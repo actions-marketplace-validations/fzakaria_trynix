@@ -52,6 +52,11 @@
             march = "x86-64";
           };
 
+          # SCOTT and Chinook as SQLite databases, published to
+          # trynix.cachix.org so a link can boot them next to sqlite
+          # (nix/example-dbs.nix)
+          example-dbs = import ./nix/example-dbs.nix { inherit pkgs; };
+
           # the guest image the browser VM boots: kernel, initramfs and
           # the BIOS blobs (nix/guest.nix)
           inherit (import ./nix/guest.nix { inherit pkgs; })
@@ -59,6 +64,11 @@
             initramfs
             guest
             ;
+
+          # the native QEMU the snapshot is taken on, from the fork and
+          # the patches, so it is never older than the engine
+          # (nix/native-qemu.nix)
+          native-qemu = import ./nix/native-qemu.nix { inherit pkgs; };
         }
       );
 
@@ -91,14 +101,21 @@
             pkgs.gnupatch
           ];
 
-          # build the native QEMU the snapshot is taken on
-          build-native-qemu = tool "build-native-qemu" ./tools/build-native-qemu.sh [
-            pkgs.docker
-            pkgs.rsync
-          ];
-
-          # take the migration snapshot: --qemu, --guest, --out
-          make-snapshot = tool "make-snapshot" "${pkgs.python3}/bin/python3 ${./tools/make-snapshot.py}" [ ];
+          # take the migration snapshot on the flake's native QEMU
+          # (packages.native-qemu): --guest, --out
+          make-snapshot = {
+            type = "app";
+            program = "${
+              pkgs.writeShellApplication {
+                name = "make-snapshot";
+                runtimeInputs = [ ];
+                text = ''
+                  export TRYNIX_NATIVE_QEMU=${self.packages.${system}.native-qemu}/bin/qemu-system-x86_64
+                  exec ${pkgs.python3}/bin/python3 ${./tools/make-snapshot.py} "$@"
+                '';
+              }
+            }/bin/make-snapshot";
+          };
 
           # boot the built site in a real browser, repeatedly, and fail
           # if the guest does not reach a shell
@@ -117,6 +134,17 @@
               python = pkgs.python3.withPackages (ps: [ ps.websocket-client ]);
             in
             tool "cpu-test" "${python}/bin/python3 ${./tools/cpu-test.py}" [
+              pkgs.chromium
+            ];
+
+          # call the page's WebMCP tools the way an agent would, through a
+          # polyfill, since no headless browser ships the API yet.
+          # The tools directory as a whole, since this imports cpu-test.py
+          webmcp-test =
+            let
+              python = pkgs.python3.withPackages (ps: [ ps.websocket-client ]);
+            in
+            tool "webmcp-test" "${python}/bin/python3 ${./tools}/webmcp-test.py" [
               pkgs.chromium
             ];
 
@@ -259,6 +287,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          vendor = import ./nix/vendor.nix { inherit pkgs; };
         in
         {
           # the site assembles: the entry page and the hashed module tree
@@ -301,6 +330,11 @@
 
           # the test suites, offline: node for the site's narinfo parser
           # against a fixture, python for the benchmark tools' parsers
+          #
+          # A writable copy of the tree rather than the source itself,
+          # so the vendored dependencies can be put where the site's
+          # modules import them from — which is what lets the bzip2 test
+          # drive the real decoder instead of a stand-in.
           tests =
             pkgs.runCommand "trynix-tests"
               {
@@ -310,7 +344,10 @@
                 ];
               }
               ''
-                cd ${self}
+                cp -r ${self} tree
+                chmod -R u+w tree
+                cd tree
+                ln -s ${vendor} site/vendor
                 node --test tests/site/*.test.mjs
                 python3 -m unittest discover -s tests/tools -t .
                 touch $out

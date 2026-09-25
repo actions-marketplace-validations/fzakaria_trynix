@@ -5,6 +5,16 @@
 // virtio-9p, and the serial console lands in the terminal.
 // docs/design.md holds the architecture.
 
+import {
+  AnalyticsEvent,
+  BootMode,
+  LoadOperation,
+  LoadStage,
+  ResolutionOutcome,
+  SelectionMethod,
+  createLoadTelemetry,
+  track,
+} from "./analytics.js";
 import { walkClosure } from "./closure.js";
 import { fetchNar } from "./store.js";
 import { startVM } from "./boot.js";
@@ -12,10 +22,19 @@ import { fetchWithProgress, mapConcurrent, warmHttpCache } from "./net.js";
 import { ProgressPanel } from "./progress.js";
 import { PackagePicker } from "./search.js";
 import { parseSpecs, resolveSpecs } from "./ranges.js";
-import { versionsOf } from "./multiverse.js";
+import {
+  bootable,
+  identify,
+  multiverseUrl,
+  searchAttrs,
+  versionRowsOf,
+} from "./multiverse.js";
+import { registerTools } from "./webmcp.js";
 import { RangeComplete } from "./complete.js";
 import { readUrl, writeUrl } from "./url.js";
 import {
+  holdsPath,
+  NOT_FOUND,
   parseSubstituters,
   readSubstituters,
   setExtraSubstituters,
@@ -32,6 +51,7 @@ import {
   QEMU_WASM,
   QEMU_WORKER,
   SNAPSHOT_URL,
+  SYSTEM,
 } from "./config.js";
 import { asset, assets, manifest } from "./assets.js";
 import { buildReport } from "./report.js";
@@ -55,13 +75,31 @@ const terminalElement = document.getElementById("terminal");
 const keyBarElement = document.getElementById("keybar");
 const consoleVeil = document.getElementById("console-veil");
 const consoleNote = document.getElementById("console-note");
+const consoleSpinner = document.getElementById("console-spinner");
 const rebootLink = document.getElementById("reboot-link");
 const debugLog = document.getElementById("debug-log");
 const addNote = document.getElementById("add-note");
 
+// What the console veil says once a boot has failed, in place of the
+// progress it was reporting.
+const BOOT_FAILED_NOTE = "boot failed";
+
 // The selection: digest -> { digest, label, attr, version, storePath }.
 // A package chosen any of the three ways lands here in the same shape,
 // which is what lets the URL describe all of them.
+//
+// Two fields are filled in afterwards, from the network:
+//
+//   held   whether a configured cache actually holds the path: true,
+//          false, or null while nothing has answered yet
+//   named  the (attribute, version) a pasted store path turned out to
+//          be, when the index can name it
+//
+// `held` is the page checking rather than claiming, and the store-path
+// lane is why it exists: a pasted digest is whatever the reader typed,
+// and no index can say whether a cache serves it. For a version that
+// came out of the index the answer is nearly always yes, and it still
+// costs nothing, since the boot needs that narinfo anyway.
 const selection = new Map();
 
 const basenameOf = (info) => info.storePath.slice(STORE_PREFIX.length);
@@ -77,19 +115,78 @@ function digestFromPath(raw) {
   return DIGEST_PATTERN.test(s) ? s : null;
 }
 
+// Clicking a version already in the selection takes it back out. The
+// picker offers this on the pill itself, so a misclick is undone where
+// it happened rather than down at the chips.
+function toggle(entry) {
+  if (selection.has(entry.digest)) {
+    deselect(entry.digest);
+    return;
+  }
+  select(entry);
+}
+
 function select(entry) {
   selection.set(entry.digest, entry);
   render();
+  probe(entry);
+  if (entry.attr === undefined) {
+    name(entry);
+  }
+}
+
+// Ask the caches whether they hold this path, and redraw when they
+// answer. This is the one failure the page can see coming, so it is
+// worth saying while there is still a cache lane to paste into, rather
+// than three seconds into a walk.
+async function probe(entry) {
+  const held = await holdsPath(entry.digest, readSubstituters());
+  entry.held = held;
+  // A selection removed while the fetch was in flight stays removed.
+  if (selection.has(entry.digest)) {
+    render();
+  }
+}
+
+// Every path that no cache admitted to having, asked again. Adding a
+// cache is exactly the fix for a path cache.nixos.org does not serve,
+// so the warning on the chip is re-earned rather than left standing.
+function reprobe() {
+  for (const entry of selection.values()) {
+    if (entry.held !== true) {
+      probe(entry);
+    }
+  }
+}
+
+// What a pasted store path is, when the index can say. The multiverse
+// publishes a digest-keyed lookup, so 32 opaque characters become an
+// attribute, a version, and a link to the page describing them.
+async function name(entry) {
+  const named = await identify(entry.digest);
+  if (named === null) {
+    return;
+  }
+  entry.named = named;
+  if (selection.has(entry.digest)) {
+    render();
+  }
 }
 
 function deselect(digest) {
   selection.delete(digest);
+  notes = [];
   render();
 }
 
 // The extra caches in effect: the page's copy of what the caches lane
 // says, and what the link carries.
 let extraCaches = [];
+
+// The package picker, once the lanes below have built it. Named here
+// because render() marks its pills, and a selection can change before
+// the lanes are wired (a shared link restores one).
+let picker;
 
 // The link for what is on screen: the selection and the caches.
 function urlState() {
@@ -105,25 +202,109 @@ function urlState() {
   };
 }
 
+// What the page has to say about the selection beyond the chips: a
+// version a link asked for that the index does not have, or has and
+// cannot boot. Kept here rather than written straight to the status
+// line because every redraw rewrites that line, and a note about a
+// package is still true after the next chip lands. Cleared by the next
+// thing the reader does.
+let notes = [];
+
+function setNotes(list) {
+  notes = list;
+  render();
+}
+
+// One chip, carrying the same two targets a version pill in the picker
+// carries: the label links to what the index says about this package,
+// and the x removes it from the selection. A pasted store path the
+// index cannot name has nothing to link to, so its label is plain text.
+function chipFor(entry) {
+  const target =
+    entry.attr !== undefined
+      ? { attr: entry.attr, version: entry.version }
+      : (entry.named ?? null);
+
+  const chip = document.createElement("span");
+  chip.className = entry.held === false ? "chip missing" : "chip";
+
+  // A pasted store path the index could name says what it is. The path
+  // itself stays in the tooltip either way.
+  const text =
+    entry.named === undefined
+      ? entry.label
+      : `${entry.named.attr} ${entry.named.version}`;
+  const held = entry.held === false ? `: ${NOT_FOUND}` : "";
+
+  const label = document.createElement(target === null ? "span" : "a");
+  label.textContent = `${text}${entry.held === false ? " ⚠" : ""}`;
+  label.title = `${entry.storePath ?? entry.digest}${held}`;
+  if (target !== null) {
+    label.className = "out";
+    label.href = multiverseUrl(target);
+    label.title =
+      `${target.attr} ${target.version ?? ""} on nixmultiverse.com`.trim() +
+      `. ${entry.storePath ?? entry.digest}${held}`;
+    label.rel = "noopener";
+    label.target = "_blank";
+  }
+
+  const drop = document.createElement("button");
+  drop.type = "button";
+  drop.className = "drop";
+  drop.textContent = "✕";
+  drop.title = `remove ${text}`;
+  drop.ariaLabel = `remove ${text} from the selection`;
+  drop.onclick = () => deselect(entry.digest);
+
+  chip.append(label, drop);
+  return chip;
+}
+
+// Selected paths that a configured cache answered for and none holds.
+// A path whose probe is still in flight, or whose caches could not be
+// reached, is not among them: neither proves the boot fails.
+function unheld() {
+  return [...selection.values()].filter((e) => e.held === false);
+}
+
+// Why a selection with unheld paths cannot boot, for the status line
+// and for an agent's boot call.
+function missingNote(missing) {
+  return `${NOT_FOUND}: ${missing.map((e) => e.label).join(", ")}`;
+}
+
+// The button offers a boot only when there is something to boot and no
+// cache has said it lacks any of it. One missing path fails the whole
+// closure walk. Adding a cache reprobes, and removing the chip redraws,
+// so either fix turns the button back on.
+function refreshBootButton() {
+  bootButton.disabled = selection.size === 0 || unheld().length > 0;
+}
+
 // The chips, the status line, and the address bar all describe the same
 // selection, so they are redrawn together.
 function render() {
   const entries = [...selection.values()];
 
-  selectionElement.replaceChildren(
-    ...entries.map((entry) => {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "chip";
-      chip.title = `${entry.storePath ?? entry.digest} — click to remove`;
-      chip.textContent = `${entry.label} ✕`;
-      chip.onclick = () => deselect(entry.digest);
-      return chip;
-    }),
-  );
+  selectionElement.replaceChildren(...entries.map(chipFor));
+  // The pills in the search list say which versions are chosen, and a
+  // version can leave the selection by its chip as well as by its pill.
+  picker?.refresh();
 
-  bootButton.disabled = entries.length === 0;
-  status.textContent = entries.length === 0 ? "nothing selected yet" : "";
+  refreshBootButton();
+
+  // A path no cache holds is the one thing worth repeating on every
+  // redraw, next to the button it disables.
+  const missing = unheld();
+  const lines = [...notes];
+  if (entries.length === 0) {
+    lines.push("nothing selected yet");
+  }
+  if (missing.length > 0) {
+    lines.push(missingNote(missing));
+  }
+  status.textContent = lines.join(" · ");
 
   // A package with an attribute is shareable by name; a raw store path
   // rides as a path, and the caches ride along. Either way the link
@@ -137,7 +318,8 @@ onLog((lines) => {
   debugLog.scrollTop = debugLog.scrollHeight;
 });
 
-const entryOf = (version) => ({
+const entryOf = (version, selectionMethod = SelectionMethod.PICKER) => ({
+  selectionMethod,
   digest: version.digest,
   label: `${version.attr} ${version.version}`,
   attr: version.attr,
@@ -147,27 +329,59 @@ const entryOf = (version) => ({
 
 // ---------- the three lanes ----------
 
-new PackagePicker({
+picker = new PackagePicker({
   input: document.getElementById("search"),
   results: document.getElementById("search-results"),
-  onPick: (version) => select(entryOf(version)),
+  selected: (version) => selection.has(version.digest),
+  onToggle: (version) => {
+    notes = [];
+    toggle(entryOf(version));
+  },
 });
 
 rangesForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   rangesResults.replaceChildren();
+  notes = [];
 
+  // Measure the time spent parsing and resolving package ranges.
+  const started = performance.now();
   let specs;
   try {
     specs = parseSpecs(rangesInput.value);
   } catch (err) {
+    track(AnalyticsEvent.RANGE, {
+      outcome: ResolutionOutcome.FAILED,
+      duration_ms: Math.round(performance.now() - started),
+    });
     rangesResults.textContent = String(err);
     return;
   }
 
-  const { resolved, problems } = await resolveSpecs(specs);
+  let resolution;
+  try {
+    resolution = await resolveSpecs(specs);
+  } catch (err) {
+    track(AnalyticsEvent.RANGE, {
+      outcome: ResolutionOutcome.FAILED,
+      duration_ms: Math.round(performance.now() - started),
+    });
+    rangesResults.textContent = String(err);
+    return;
+  }
+  const { resolved, problems } = resolution;
+  track(AnalyticsEvent.RANGE, {
+    outcome:
+      problems.length === 0
+        ? ResolutionOutcome.SUCCESS
+        : resolved.length === 0
+          ? ResolutionOutcome.FAILED
+          : ResolutionOutcome.PARTIAL,
+    duration_ms: Math.round(performance.now() - started),
+    package_count: resolved.length,
+  });
   for (const version of resolved) {
-    select(entryOf(version));
+    select(entryOf(version, SelectionMethod.RANGE));
   }
 
   const lines = [
@@ -182,6 +396,11 @@ rangesForm.addEventListener("submit", async (event) => {
 // in nixpkgs history satisfied every spec at once, so the versions were
 // built against each other.
 const grailLink = document.getElementById("grail-link");
+grailLink.addEventListener("click", (event) => {
+  if (event.target.closest("a") !== null) {
+    track(AnalyticsEvent.GRAIL);
+  }
+});
 const GRAIL_URL = "https://fzakaria.github.io/grail/";
 
 function renderGrailLink() {
@@ -213,6 +432,7 @@ walkForm.addEventListener("submit", (event) => {
     status.textContent = `need a store path with its ${DIGEST_LENGTH}-character digest`;
     return;
   }
+  notes = [];
   select({
     digest,
     label: raw.startsWith(STORE_PREFIX) ? raw.slice(STORE_PREFIX.length) : raw,
@@ -241,6 +461,7 @@ cachesInput.addEventListener("input", () => {
     cachesStatus.textContent =
       extraCaches.length === 0 ? "" : "in the link above";
     render();
+    reprobe();
   } catch (err) {
     cachesStatus.textContent = String(err);
   }
@@ -399,12 +620,19 @@ function reboot() {
 // their way. When the last one is in, QEMU is released and the
 // terminal goes live.
 async function boot() {
+  // Capture the requested selection before asynchronous work can change it.
+  const entries = [...selection.values()];
+  const telemetry = createLoadTelemetry(entries, LoadOperation.BOOT);
+  let stage = LoadStage.CLOSURE;
+  let mode = BootMode.UNKNOWN;
+
   // The engine is threaded, and its threads need SharedArrayBuffer,
   // which a browser only hands to a cross-origin isolated page. Say so
   // before anything downloads: without this the closure is fetched and
   // the engine instantiated, and the run dies seconds later on a
   // missing global, with nothing on the page to say why.
   if (!globalThis.crossOriginIsolated) {
+    telemetry.finish(LoadStage.ISOLATION);
     log("not cross-origin isolated: SharedArrayBuffer is unavailable");
     status.textContent =
       "not cross-origin isolated, so SharedArrayBuffer is missing and the engine cannot start — reload once, and if that does not help the browser is blocking the service worker that sets the headers";
@@ -414,6 +642,7 @@ async function boot() {
   bootSection.hidden = false;
   bootButton.disabled = true;
   consoleVeil.hidden = false;
+  consoleSpinner.hidden = false;
   consoleNote.textContent = "fetching…";
   const panel = new ProgressPanel(bootProgress);
 
@@ -426,7 +655,7 @@ async function boot() {
   const vmRow = panel.row("virtual machine");
 
   try {
-    const roots = await rootsOf([...selection.keys()]);
+    const roots = await rootsOf(entries.map((entry) => entry.digest));
     const rootDigests = digestsOf(roots);
     const closure = await walkRoots(rootDigests, (n) =>
       walkRow.note(`${n} narinfos`),
@@ -454,6 +683,7 @@ async function boot() {
       signatureRow.done(`${closure.size} verified`);
     }
 
+    stage = LoadStage.DOWNLOAD;
     const engineUrls = await assets([QEMU_MAIN, QEMU_WASM, QEMU_WORKER]);
     const engine = {
       main: engineUrls.get(QEMU_MAIN),
@@ -482,6 +712,7 @@ async function boot() {
         name,
         await fetchWithProgress(await asset(`guest/${name}`), {
           onBytes: (n) => guestRow.add(n),
+          onCacheRead: telemetry.cacheRead,
         }),
       ]),
     ).then((entries) => {
@@ -493,6 +724,7 @@ async function boot() {
     // is already up; absent, the same arguments cold-boot.
     const snapshotPromise = fetchWithProgress(await asset(SNAPSHOT_URL), {
       onTotal: (n) => snapshotRow.setTotal(n),
+      onCacheRead: telemetry.cacheRead,
       onBytes: (n) => snapshotRow.add(n),
     }).then(
       (bytes) => {
@@ -516,6 +748,7 @@ async function boot() {
       snapshotPromise,
     ]).then(([, guestFiles, machine, snapshot]) => {
       resuming = snapshot !== null;
+      mode = resuming ? BootMode.SNAPSHOT : BootMode.COLD;
       bootMode = resuming ? "resumed from the snapshot" : "cold booted";
       log(
         snapshot === null
@@ -541,7 +774,11 @@ async function boot() {
       infos,
       NAR_CONCURRENCY,
       async (info) => {
-        const entries = await fetchNar(info, (n) => closureRow.add(n));
+        const entries = await fetchNar(
+          info,
+          (n) => closureRow.add(n),
+          telemetry.cacheRead,
+        );
         const vm = await vmPromise;
         vm.share.write(basenameOf(info), entries);
       },
@@ -559,6 +796,7 @@ async function boot() {
     vmStarted = true;
     mounted = closure;
 
+    stage = LoadStage.GUEST;
     const ready = vm.run(basenamesOf(closure, rootDigests));
     log("virtual machine running");
     reportSilent(vm, closure, roots);
@@ -568,15 +806,23 @@ async function boot() {
     bootButton.disabled = false;
 
     await ready;
+    telemetry.finish(LoadStage.READY, mode);
     log("guest at its prompt");
     vmRow.done("running");
     consoleVeil.hidden = true;
   } catch (err) {
+    telemetry.finish(stage, mode);
     log(`boot failed: ${err.message}`);
     vmRow.fail(String(err));
-    status.textContent = `${err} — see the debug log`;
+    // The error is on the progress row. The status line goes back to
+    // describing the selection, which names any path no cache holds.
+    render();
     document.getElementById("debug").open = true;
-    bootButton.disabled = false;
+    // The veil stays over the empty terminal, and says the boot is over
+    // rather than still fetching.
+    consoleSpinner.hidden = true;
+    consoleNote.textContent = BOOT_FAILED_NOTE;
+    refreshBootButton();
   }
 }
 
@@ -601,6 +847,13 @@ rebootLink.addEventListener("click", (event) => {
 // the one directory the guest already has on PATH. Only paths it does
 // not already have are fetched.
 async function addToRunningVM() {
+  // Count only new selected roots when extending an existing guest.
+  const entries = [...selection.values()].filter(
+    (entry) => !mounted.has(entry.digest),
+  );
+  const telemetry = createLoadTelemetry(entries, LoadOperation.ADD);
+  let stage = LoadStage.CLOSURE;
+
   bootButton.disabled = true;
   const panel = new ProgressPanel(bootProgress);
   const row = panel.row("adding");
@@ -614,11 +867,13 @@ async function addToRunningVM() {
       mounted,
     );
     if (fresh.size === 0) {
+      telemetry.finish(LoadStage.READY);
       row.done("already there");
-      bootButton.disabled = false;
+      refreshBootButton();
       return;
     }
 
+    stage = LoadStage.DOWNLOAD;
     const infos = [...fresh.values()];
     row.setTotal(infos.reduce((sum, i) => sum + i.fileSize, 0));
     const unpacked = await mapConcurrent(
@@ -626,7 +881,7 @@ async function addToRunningVM() {
       NAR_CONCURRENCY,
       async (info) => ({
         basename: basenameOf(info),
-        entries: await fetchNar(info, (n) => row.add(n)),
+        entries: await fetchNar(info, (n) => row.add(n), telemetry.cacheRead),
       }),
     );
 
@@ -635,12 +890,14 @@ async function addToRunningVM() {
     }
     vm.add(unpacked, basenamesOf(mounted, rootDigests));
     reportSilent(vm, mounted, roots);
+    telemetry.finish(LoadStage.READY);
     row.done(`${fresh.size} paths added`);
     renderClosure(mounted);
   } catch (err) {
+    telemetry.finish(stage);
     row.fail(String(err));
   } finally {
-    bootButton.disabled = false;
+    refreshBootButton();
   }
 }
 
@@ -671,7 +928,9 @@ document.getElementById("copy-report").addEventListener("click", async () => {
 
 // A package named without a version means "whatever the index has
 // newest", which is what makes ?pkg=ripgrep a durable link.
-async function restore({ pkgs, paths }) {
+async function restore({ pkgs, paths }, selectionMethod = SelectionMethod.URL) {
+  const said = [];
+
   for (const path of paths) {
     const digest = digestFromPath(path);
     if (digest !== null) {
@@ -685,17 +944,43 @@ async function restore({ pkgs, paths }) {
     }
   }
 
+  // The whole version list, not only the versions with a build, so a
+  // link asking for a version that exists and cannot boot is answered
+  // with that fact instead of "not in the index".
   for (const { attr, version } of pkgs) {
-    const versions = await versionsOf(attr);
+    const versions = await versionRowsOf(attr);
     const hit =
       version === null
-        ? versions.find((v) => v.alive !== false)
+        ? versions.find(bootable)
         : versions.find((v) => v.version === version);
+
+    // Three different misses, and the difference matters to whoever
+    // sent the link.
     if (hit === undefined) {
-      status.textContent = `${attr}${version === null ? "" : ` ${version}`} is not in the index`;
+      if (versions.length === 0) {
+        said.push(`${attr} is not in the index`);
+      } else if (version === null) {
+        said.push(`no version of ${attr} can be booted here`);
+      } else {
+        said.push(`the index has no ${attr} ${version}`);
+      }
       continue;
     }
-    select(entryOf(hit));
+
+    // A version nixpkgs shipped without a build for this system has no
+    // store path to select, so the link cannot be honoured at all.
+    if (!bootable(hit)) {
+      said.push(
+        `${attr} ${hit.version} shipped in nixpkgs with no ${SYSTEM} build, so there is nothing to fetch`,
+      );
+      continue;
+    }
+
+    select(entryOf(hit, selectionMethod));
+  }
+
+  if (said.length > 0) {
+    setNotes(said);
   }
 }
 
@@ -757,3 +1042,88 @@ if (!STORE_PATH.startsWith("__")) {
   document.getElementById("store-path-footer").textContent = STORE_PATH;
   document.getElementById("store").hidden = false;
 }
+
+// ---------- the tools an agent drives this page with ----------
+
+// The same operations the three lanes and the boot button perform,
+// named and given argument schemas so an agent can call them instead
+// of clicking (webmcp.js). Nothing new happens here: every one of
+// these is the function the reader's click already runs.
+const page = {
+  state: () => ({
+    booted: vmStarted,
+    bootMode,
+    closurePaths: mounted.size,
+    selection: [...selection.values()].map((entry) => ({
+      attr: entry.attr ?? entry.named?.attr ?? null,
+      version: entry.version ?? entry.named?.version ?? null,
+      storePath: entry.storePath ?? null,
+      // Whether a configured cache admits to holding it: false is the
+      // one failure worth knowing about before a boot rather than
+      // three seconds into one.
+      // null rather than undefined, which JSON.stringify drops: a key
+      // that is missing only while a probe is in flight is worse to
+      // read than one that is explicitly unanswered.
+      inCache: entry.held ?? null,
+    })),
+    caches: extraCaches,
+    link: new URL(writeUrl(urlState()), location.href).href,
+  }),
+
+  search: (query, limit) => searchAttrs(query, limit),
+
+  // Trimmed to what a caller choosing a version needs. The full row
+  // carries sizes and a name the picker draws with, and none of that
+  // helps an agent decide.
+  versions: async (attr) =>
+    (await versionRowsOf(attr)).map((row) => ({
+      version: row.version,
+      bootable: bootable(row),
+      closureSize: row.closureSize,
+    })),
+
+  // An attribute named without a version means the newest the index
+  // can boot, which is what restore() reads a missing version as, but
+  // only when it is null rather than absent.
+  select: ({ packages, storePaths }) =>
+    restore(
+      {
+        pkgs: packages.map(({ attr, version = null }) => ({ attr, version })),
+        paths: storePaths,
+      },
+      SelectionMethod.AGENT,
+    ),
+
+  // A guest that is already running takes the new paths without a
+  // reboot, which is the same thing the button does once it is up.
+  async boot() {
+    // The button is disabled for a path no cache holds, so the tool
+    // answers the same way instead of downloading toward a failure.
+    const missing = unheld();
+    if (missing.length > 0) {
+      return `the boot did not start: ${missingNote(missing)}`;
+    }
+    if (vmStarted) {
+      await addToRunningVM();
+      return `added to the running guest; ${mounted.size} paths mounted`;
+    }
+    await boot();
+    if (!vmStarted) {
+      return `the boot did not start: ${status.textContent}`;
+    }
+    return `booted; ${mounted.size} paths mounted`;
+  },
+
+  // The caches lane, as an operation. A cache is reachable from a page
+  // only if it allows cross-origin reads, and every path it serves is
+  // still checked against the key given here before it is booted.
+  caches(list) {
+    applyCaches(list);
+    reprobe();
+    return page.state();
+  },
+
+  guest: () => window.trynix ?? null,
+};
+
+registerTools(page);

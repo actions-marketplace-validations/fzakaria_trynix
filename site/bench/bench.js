@@ -56,6 +56,10 @@ const MILESTONES = [
     label:
       "a jump caches its successor, calls inside a batch go direct, 64-bit multiplies inline",
   },
+  {
+    tag: "engine-20260912-2220",
+    label: "the guest kernel moves from Linux 6.1 to 7.2.5",
+  },
 ];
 
 // The suite exec-bench runs, in the order the charts show them.
@@ -597,6 +601,12 @@ function describeRunner(records) {
     ],
     ["CPU", `${runner.cpu}, ${runner.cores} hardware threads`],
     [
+      "latest run placement",
+      runner.cpu_affinity
+        ? `CPUs ${runner.cpu_affinity.join(", ")}; NUMA memory node ${runner.memory_node}`
+        : null,
+    ],
+    [
       "memory",
       typeof runner.memory_gib === "number" ? `${runner.memory_gib} GiB` : null,
     ],
@@ -620,15 +630,6 @@ function describeRunner(records) {
         `${unbuilt.length} pinned engines could not be rebuilt: `,
         unbuilt.map((r) => `${r.commit.slice(0, 7)} (${r.subject})`).join("; "),
         ". Releases before guest/machine.json existed cannot be driven by today's page either.",
-      ]),
-    );
-  }
-  const unmeasured = records.filter((r) => r.unmeasured);
-  for (const reason of new Set(unmeasured.map((r) => r.unmeasured))) {
-    const these = unmeasured.filter((r) => r.unmeasured === reason);
-    host.append(
-      html("p", {}, [
-        `${these.length} releases carry no numbers, ${these[0].tag} to ${these[these.length - 1].tag}: ${reason}`,
       ]),
     );
   }

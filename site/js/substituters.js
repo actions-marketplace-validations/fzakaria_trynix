@@ -17,6 +17,10 @@ import { CACHE_URL } from "./config.js";
 import { parseNarinfo } from "./closure.js";
 import { cachedResponse, storeInCache } from "./cache.js";
 
+// How the page words a path that every configured cache answered for and
+// none holds, in the walk's error and on the selection.
+export const NOT_FOUND = "not found in any configured cache";
+
 // Nix's own key for cache.nixos.org, so the default path verifies
 // without the reader configuring anything.
 export const DEFAULT_SUBSTITUTERS = [
@@ -141,7 +145,41 @@ export async function fetchNarinfo(digest, substituters) {
   if (failures.length > 0) {
     throw new Error(`${digest}: ${failures.join("; ")}`);
   }
-  throw new Error(`${digest}: no configured cache holds it`);
+  throw new Error(`${digest}: ${NOT_FOUND}`);
+}
+
+// Whether some configured cache holds this path. True, false when every
+// cache answered that it does not, and null when not one of them could
+// be asked at all, which means offline or a cache that sends no CORS
+// headers. Three states, because "the cache does not have it" and "the
+// cache could not be reached" are different claims and only the first
+// one says a boot cannot work.
+//
+// This is what the page asks the moment a package is picked. A pasted
+// store path has no index entry to consult, and for a version that came
+// out of the index the census verdict records the last fetch anyone
+// made against the path, which may be a week old. The narinfo this
+// fetches lands in the Cache API on the way past, so the closure walk
+// that follows a boot finds it already there and the check costs one
+// round trip in total.
+export async function holdsPath(digest, substituters) {
+  let asked = false;
+
+  for (const substituter of substituters) {
+    let text;
+    try {
+      text = await fetchNarinfoText(`${substituter.url}/${digest}.narinfo`);
+    } catch {
+      // This one could not be asked; another one still might hold it.
+      continue;
+    }
+    asked = true;
+    if (text !== null) {
+      return true;
+    }
+  }
+
+  return asked ? false : null;
 }
 
 // The narinfo text, or null when the cache answers that it has no

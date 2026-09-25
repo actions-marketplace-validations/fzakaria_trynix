@@ -26,18 +26,49 @@ The pieces already exist in sibling projects; trynix is the glue:
    across outputs gets its `bin` sibling too, from the digest-keyed
    `outs/` shards the multiverse publishes beside the index
    ([site/js/outputs.js](../site/js/outputs.js)).
+
+   Not every version resolves. The multiverse's `versions/` shards list
+   every `(attribute, version)` nixpkgs ever shipped, 310,860 pairs,
+   while its per-system `meta-` shards hold a store path only for the
+   274,729 Hydra actually built for x86_64-linux. The other 36,131 are
+   unfree, broken, or out of the jobset, and there is nothing in the
+   cache to fetch for them. The picker joins the two shards rather than
+   showing only the second
+   ([site/js/multiverse.js](../site/js/multiverse.js), `mergeVersions`).
+   A version with no build for this system is shown struck through with
+   the reason rather than dropped, so the list matches the version count
+   beside the attribute and a reader is told where the version they came
+   for went. Every version number in the list is a link to that
+   version's page on the index, and the pick target sits beside it, so
+   the two clicks stay distinguishable without an icon on every row.
+   The pick target is a toggle: a chosen version's pill is tinted, and
+   clicking it again takes the version back out, which undoes a misclick
+   where it happened rather than down at the chips.
+
+   Whether a cache serves a path is a separate question from whether the
+   index has one, and the page asks it directly: every selection is
+   confirmed against the configured caches the moment it is picked
+   ([site/js/substituters.js](../site/js/substituters.js), `holdsPath`),
+   and asked again when a cache is added. The store-path lane is what
+   this is for, since a pasted digest is whatever the reader typed and
+   no index can speak for it. The index's own census verdict goes unread:
+   it is up to a week old and has almost nothing to report, its run of
+   2026-09-06 having found all 607,535 indexed narinfos still served.
+
 2. **Walk.** Breadth-first over narinfos from cache.nixos.org to the
    full runtime closure, and verify every signature against the
    configured keys. The cache serves `access-control-allow-origin: *`,
    so plain `fetch` works from any origin. Narinfos are kept in the
    Cache API like everything else immutable, so a walk done once costs
    no network again.
-3. **Fetch and unpack, streaming.** A NAR arrives xz or zstd compressed
-   depending on when it was built; both decoders are vendored. Each is
-   parsed and written into emscripten's filesystem under the share the
-   moment it lands, while the rest are still downloading and the engine
-   is still compiling. Compressed NARs are kept in the Cache API — a
-   store path is immutable, so a cached NAR can never be stale.
+3. **Fetch and unpack, streaming.** A NAR arrives bzip2, xz or zstd
+   compressed depending on when it was built, and all three decoders
+   are vendored — the bzip2 one is wasm and is imported only once a
+   path old enough to need it turns up. Each is parsed and written into
+   emscripten's filesystem under the share the moment it lands, while
+   the rest are still downloading and the engine is still compiling.
+   Compressed NARs are kept in the Cache API — a store path is
+   immutable, so a cached NAR can never be stale.
 4. **Resume.** qemu-wasm with a prebuilt guest kernel and initramfs,
    resumed from a migration snapshot rather than booted (below). The
    store enters the guest over virtio-9p; init mounts it, sources the
@@ -299,9 +330,14 @@ share described under Memory.
   (Cloudflare Pages takes a `_headers` file), for control over headers
   and caching. Not for speed: the shim costs about half a second on a
   first-ever visit and nothing after.
-- Autocompleting store paths in the store-path lane needs an index
-  keyed by digest, which the multiverse does not publish; its shards
-  are keyed by attribute.
+- Autocompleting store paths in the store-path lane needs a prefix
+  index over digests. The multiverse's `identify/` shards are keyed by
+  digest, and the page already reads them to name a pasted path back to
+  its `(attribute, version)`
+  ([site/js/multiverse.js](../site/js/multiverse.js), `identify`), but a
+  shard covers a two-character prefix and holds no ordering within it.
+  A typeahead over the rest of the digest is therefore a scan rather
+  than a lookup.
 - Block chaining in the wasm TCG backend, and an aarch64 guest as the
   emulation experiment behind it ([performance.md](./performance.md)).
 

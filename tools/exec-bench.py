@@ -70,6 +70,8 @@ COMMAND_LIMIT_SECONDS = 1800
 POLL_SECONDS = 0.25
 KIB = 1024
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+SUCCESS_STATUS = 0
+TRANSCRIPT_TAIL_LENGTH = 1500
 
 # busybox time prints "real\t0m 0.12s" (or "0m0.123s" in other builds)
 TIME_LINE = re.compile(r"^(real|user|sys)\s+(\d+)m\s*([\d.]+)s", re.MULTILINE)
@@ -89,6 +91,15 @@ def completion(transcript, marker):
         return None
     match = re.search(r"(?:^|\n)" + re.escape(marker) + r":(\d+)\r*\n", transcript)
     return int(match[1]) if match else None
+
+
+def command_error(status):
+    """Reject timeouts and failed exits before publishing a timing sample."""
+    if status is None:
+        return "timed out"
+    if status != SUCCESS_STATUS:
+        return f"command exited with status {status}"
+    return None
 
 
 STORE_PATH = re.compile(r"(/nix/store/[a-z0-9]{32}-[^/\s]+)")
@@ -172,11 +183,7 @@ def run_entry(entry, base, browser_binary, runs_dir):
         program = entry["command"].split()[0]
         marker = "EXEC_BENCH_WHICH"
         mark = len(browser.transcript())
-        browser.evaluate(
-            "window.trynix.master.ldisc.writeFromLower("
-            + json.dumps(wrap_command(f'readlink -f "$(command -v {program})"', marker) + "\n")
-            + ")"
-        )
+        browser.type(wrap_command(f'readlink -f "$(command -v {program})"', marker) + "\n")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and completion(browser.transcript()[mark:], marker) is None:
             time.sleep(POLL_SECONDS)
@@ -188,10 +195,7 @@ def run_entry(entry, base, browser_binary, runs_dir):
             cpu_before, _ = group_usage(pgid)
             peak_rss = 0
             t0 = time.monotonic()
-            browser.evaluate(
-                "window.trynix.master.ldisc.writeFromLower("
-                + json.dumps(wrap_command(entry["command"], marker) + "\n") + ")"
-            )
+            browser.type(wrap_command(entry["command"], marker) + "\n")
             status = None
             while time.monotonic() - t0 < COMMAND_LIMIT_SECONDS:
                 _, rss = group_usage(pgid)
@@ -210,12 +214,14 @@ def run_entry(entry, base, browser_binary, runs_dir):
                 "browser_cpu_seconds": round(cpu_after - cpu_before, 2),
                 "browser_peak_rss_bytes": peak_rss,
             }
-            if status is None:
-                measurement["error"] = "timed out"
-                result[label] = measurement
-                result["transcript_tail"] = said[-1500:]
-                break
+            # Report a failed benchmark run and preserve the guest's diagnosis.
+            error = command_error(status)
+            if error is not None:
+                measurement["error"] = error
+                result["transcript_tail"] = said[-TRANSCRIPT_TAIL_LENGTH:]
             result[label] = measurement
+            if status is None:
+                break
             print(
                 f"  {entry['name']:9s} {label:4s} wall {wall:8.2f}s"
                 f" guest user {measurement['guest'].get('user', float('nan')):7.2f}s"
