@@ -49,6 +49,30 @@ export function parseNarinfo(text) {
 // The digest is the leading 32 characters of a store basename.
 export const digestOf = (basename) => basename.slice(0, DIGEST_LENGTH);
 
+// The part of a walked closure (digest -> narinfo) that `rootDigests`
+// reach through references, as a Map of the same shape: how the page
+// asks what one selected program's own closure holds, apart from what
+// the programs selected beside it bring.
+export function reachable(closure, rootDigests) {
+  const reached = new Map();
+  const pending = rootDigests.filter((digest) => closure.has(digest));
+  while (pending.length > 0) {
+    const digest = pending.pop();
+    if (reached.has(digest)) {
+      continue;
+    }
+    const info = closure.get(digest);
+    reached.set(digest, info);
+    for (const ref of info.references) {
+      const next = digestOf(ref);
+      if (closure.has(next) && !reached.has(next)) {
+        pending.push(next);
+      }
+    }
+  }
+  return reached;
+}
+
 // Resolved lazily to avoid a cycle: substituters.js parses narinfos
 // with the function above.
 async function fetchFrom(digest) {
@@ -60,7 +84,8 @@ async function fetchFrom(digest) {
 // Breadth-first walk from one root digest to the full runtime closure,
 // FETCH_CONCURRENCY narinfos in flight at a time. Returns a Map of
 // digest -> parsed narinfo in discovery order; onProgress hears the
-// count as it grows.
+// count as it grows, with the narinfo that grew it, so a caller can
+// start on a path before the walk is over.
 //
 // `known` is a closure already walked. Paths in it are neither fetched
 // nor returned, so walking several roots that share a glibc costs one
@@ -89,7 +114,7 @@ export async function walkClosure(
       // being fetched twice.
       for (const [j, info] of infos.entries()) {
         closure.set(batch[j], info);
-        onProgress(closure.size);
+        onProgress(closure.size, info);
 
         for (const ref of info.references) {
           const digest = digestOf(ref);

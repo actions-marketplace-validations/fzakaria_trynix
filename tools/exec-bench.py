@@ -12,15 +12,36 @@ closure in over 9p and translating everything, the second is warm.
     nix run .#exec-bench -- --site <site> --json new.json
     nix run .#exec-bench -- --site <site> --engine <dir> --json new.json --baseline old.json
 
---engine overlays a locally built engine over the site's qemu/ files in
-a scratch copy. --baseline prints the ratio of every number against an
-earlier run. --only picks entries by name. The suite is the table below;
-`path=` entries are fetched from the default cache, `pkg=` entries are
-resolved by the page's index.
+--guest-engine picks which of the page's two engines runs the guest:
+unkernel (aarch64 guest, the page's default) or qemu (x86_64 guest). The
+link names the engine outright, so a record never depends on what the
+page would have chosen. --fetch says when the closure downloads, and is
+named outright too: `all` (the default here, though not the page's)
+downloads everything before the shell starts, so the cold execution
+measures the engine and not the network; `lazy` measures a first run
+that fetches store paths as the guest opens them (site/js/lazy.js).
+--cpus and --mem size the unkernel guest, named outright as well: the
+page's own default depends on the browser and the host's threads, and a
+guest on several CPUs runs a multi-threaded program like opencode in a
+fraction of the time, so a record would change with the machine and not
+the engine. The default here is two CPUs and 2048 MiB: on one CPU
+opencode's --version ranged from 50 to 114 s between runs, on two it
+stays within a few percent (docs/unkernel.md). A run whose guest booted on
+another size than it asked for (the page clamps CPUs to the host's
+threads and falls back to less memory) is an error. The qemu engine's
+guest is a fixed machine (nix/guest/machine.json) and ignores both.
+--engine overlays a locally built qemu engine
+over the site's qemu/ files in a scratch copy. --baseline prints the
+ratio of every number against an earlier run. --only picks entries by
+name. The suite is the table below; every entry is a `pkg=` the page's
+index resolves, so each engine fetches the build for its own system.
 
-Numbers per entry and execution: wall seconds from keystroke to prompt;
-the guest's own real/user/sys from busybox `time`; the browser process
-group's CPU seconds and peak RSS over the same window. The RSS is a sum
+Numbers per entry and execution: seconds from keystroke to the command's
+closing line, twice, as `page_seconds` on the page's own clock (a few
+milliseconds wide) and as `wall_seconds` on this tool's quarter-second
+poll, which is all the records before 2026-11-20 have; the guest's own
+real/user/sys from busybox `time`; the browser process group's CPU
+seconds and peak RSS over the same window. The RSS is a sum
 over processes and double-counts shared pages: compare it between runs,
 do not read it as a footprint.
 """
@@ -35,6 +56,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from dataclasses import dataclass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 cpu = None
@@ -53,21 +75,57 @@ def load(name, filename):
 # name, how the page finds it, what to type. Sizes: hello is a few
 # hundred KB, ripgrep and jujutsu are tens of MB of Rust, python is an
 # interpreter start, opencode is a 190 MB Bun binary that JITs.
+#
+# opencode is pinned to one version because its start-up cost moves
+# between releases. On x86_64 that version is the store path
+# 6pw7n475sa1d4scq8sy1qkdn2bcy0glc-opencode-1.18.29, which is what every
+# record in site/bench/history.json measured when this entry was still
+# a `path=`.
 SUITE = [
     {"name": "hello", "spec": "pkg=hello", "command": "hello"},
     {"name": "ripgrep", "spec": "pkg=ripgrep", "command": "rg --version"},
     {"name": "jujutsu", "spec": "pkg=jujutsu", "command": "jj --version"},
     {"name": "python", "spec": "pkg=python3", "command": "python3 -c 'print(1)'"},
-    {
-        "name": "opencode",
-        "spec": "path=/nix/store/6pw7n475sa1d4scq8sy1qkdn2bcy0glc-opencode-1.18.29",
-        "command": "opencode --version",
-    },
+    {"name": "opencode", "spec": "pkg=opencode@1.18.29", "command": "opencode --version"},
 ]
+
+# The page's engines (site/js/engine.js), by the name a link carries.
+UNKERNEL_ENGINE = "unkernel"
+GUEST_ENGINES = [UNKERNEL_ENGINE, "qemu"]
+DEFAULT_GUEST_ENGINE = UNKERNEL_ENGINE
+
+# When the page downloads a closure (site/js/downloads.js), by the name
+# a link carries.
+FETCH_MODES = ["all", "lazy"]
+DEFAULT_FETCH = "all"
+
+# The unkernel guest's size, as a link names it (site/js/url.js).
+@dataclass(frozen=True)
+class Guest:
+    cpus: int
+    memory_mib: int
+
+
+DEFAULT_GUEST = Guest(cpus=2, memory_mib=2048)
+
+# What the page reports of the guest it booted (site/js/unkernel.js's
+# window.trynix.kernel), or null on the qemu engine.
+BOOTED_GUEST = (
+    "(() => { const kernel = window.trynix?.kernel;"
+    " return kernel ? { cpus: kernel.stats().cpus, memoryMiB: kernel.memoryMiB } : null; })()"
+)
 
 ITERATIONS = ["cold", "warm"]
 COMMAND_LIMIT_SECONDS = 1800
 POLL_SECONDS = 0.25
+# The page's own timer (page_timer): where the page leaves its answer,
+# how often the page looks for the closing line, and how long the host
+# waits for the answer once the host has seen the line too.
+PAGE_TIMER = "__execBenchSeconds"
+PAGE_POLL_MILLISECONDS = 2
+PAGE_TIMER_GRACE_SECONDS = 2
+PAGE_TIMER_READ_SECONDS = 0.02
+MILLISECONDS_PER_SECOND = 1000
 KIB = 1024
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 SUCCESS_STATUS = 0
@@ -85,12 +143,60 @@ def wrap_command(command, marker):
     return f"time sh -c {quoted}; printf '\\n%s%s:%s\\n' '{prefix}_' '{suffix}' $?"
 
 
+def closing_pattern(marker):
+    """The regular expression for the line that ends a command: the
+    marker, a colon and the exit status, on a line of their own. Written
+    in the syntax Python and JavaScript share, since the page waits on
+    the same line (page_timer)."""
+    return r"(?:^|\n)" + re.escape(marker) + r":(\d+)\r*\n"
+
+
 def completion(transcript, marker):
     """The exit status once the whole marker line has been printed."""
     if "Stopped" in transcript:
         return None
-    match = re.search(r"(?:^|\n)" + re.escape(marker) + r":(\d+)\r*\n", transcript)
+    match = re.search(closing_pattern(marker), transcript)
     return int(match[1]) if match else None
+
+
+def page_timer(line, marker):
+    """JavaScript that types `line` into the guest and leaves, in
+    window[PAGE_TIMER], the seconds until the closing line of `marker`
+    appears, by the page's clock.
+
+    The loop below this function's caller looks at the console every
+    POLL_SECONDS, so a command that takes 20 ms reads as a quarter of a
+    second from there. The page looks every few milliseconds instead.
+    The transcript is searched whole: the marker differs per execution
+    and the echo of the typed line carries the marker in two halves, so
+    nothing printed earlier can match."""
+    return f"""(() => {{
+  const closing = new RegExp({json.dumps(closing_pattern(marker))});
+  const started = performance.now();
+  window.{PAGE_TIMER} = null;
+  window.trynix.type({json.dumps(line)});
+  const look = () => {{
+    if (closing.test(window.trynix.transcript())) {{
+      window.{PAGE_TIMER} = (performance.now() - started) / {MILLISECONDS_PER_SECOND};
+      return;
+    }}
+    setTimeout(look, {PAGE_POLL_MILLISECONDS});
+  }};
+  look();
+}})()"""
+
+
+def read_page_timer(browser):
+    """The seconds page_timer measured, or None if the page never saw
+    the closing line. The host can see the line a moment before the
+    page's own loop does, so the answer is waited for briefly."""
+    deadline = time.monotonic() + PAGE_TIMER_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        seconds = browser.evaluate(f"window.{PAGE_TIMER}")
+        if seconds is not None:
+            return round(seconds, 3)
+        time.sleep(PAGE_TIMER_READ_SECONDS)
+    return None
 
 
 def command_error(status):
@@ -151,11 +257,37 @@ def group_usage(pgid):
     return cpu_ticks / CLOCK_TICKS, rss
 
 
-def run_entry(entry, base, browser_binary, runs_dir):
+def page_query(entry, guest_engine, fetch=DEFAULT_FETCH, guest=DEFAULT_GUEST):
+    """The link's parameters for one entry: what to boot, on which
+    engine, when its closure downloads, the unkernel guest's size, and
+    to start without a click."""
+    kind, value = entry["spec"].split("=", 1)
+    return {
+        kind: value,
+        "engine": guest_engine,
+        "fetch": fetch,
+        "cpus": str(guest.cpus),
+        "mem": str(guest.memory_mib),
+        "boot": "1",
+    }
+
+
+def guest_mismatch(asked, booted):
+    """Why the guest the page booted is not the size its link asked
+    for, or None when it is or the engine reports no size."""
+    if booted is None:
+        return None
+    if booted["cpus"] != asked.cpus:
+        return f"asked for {asked.cpus} CPUs, the guest booted on {booted['cpus']} CPUs"
+    if booted["memoryMiB"] != asked.memory_mib:
+        return f"asked for {asked.memory_mib} MiB, the guest booted with {booted['memoryMiB']} MiB"
+    return None
+
+
+def run_entry(entry, base, browser_binary, runs_dir, guest_engine, fetch=DEFAULT_FETCH, guest=DEFAULT_GUEST):
     """Boot a fresh guest with the entry's package, run its command cold
     then warm, and return the measurements."""
-    kind, value = entry["spec"].split("=", 1)
-    query = urllib.parse.urlencode({kind: value, "boot": "1"})
+    query = urllib.parse.urlencode(page_query(entry, guest_engine, fetch, guest))
     url = f"{base}/?{query}"
     profile = tempfile.mkdtemp(prefix="exec-bench-", dir=runs_dir)
     browser = cpu.Browser(browser_binary, profile)
@@ -177,6 +309,12 @@ def run_entry(entry, base, browser_binary, runs_dir):
         result["shell_seconds"] = round(time.monotonic() - started, 2)
         pgid = os.getpgid(browser.process.pid)
 
+        # The guest must have booted at the size the record names.
+        mismatch = guest_mismatch(guest, browser.evaluate(BOOTED_GUEST))
+        if mismatch is not None:
+            result["error"] = mismatch
+            return result
+
         # which package the command resolves to, from the guest's own
         # PATH: the page picks a version, and a link to the run should
         # name it. This is a readlink, not a run; nothing below is warm.
@@ -195,7 +333,7 @@ def run_entry(entry, base, browser_binary, runs_dir):
             cpu_before, _ = group_usage(pgid)
             peak_rss = 0
             t0 = time.monotonic()
-            browser.type(wrap_command(entry["command"], marker) + "\n")
+            browser.evaluate(page_timer(wrap_command(entry["command"], marker) + "\n", marker))
             status = None
             while time.monotonic() - t0 < COMMAND_LIMIT_SECONDS:
                 _, rss = group_usage(pgid)
@@ -208,6 +346,7 @@ def run_entry(entry, base, browser_binary, runs_dir):
             cpu_after, _ = group_usage(pgid)
             said = browser.transcript()[mark:]
             measurement = {
+                "page_seconds": read_page_timer(browser) if status is not None else None,
                 "wall_seconds": round(wall, 2),
                 "status": status,
                 "guest": parse_time(said),
@@ -223,7 +362,8 @@ def run_entry(entry, base, browser_binary, runs_dir):
             if status is None:
                 break
             print(
-                f"  {entry['name']:9s} {label:4s} wall {wall:8.2f}s"
+                f"  {entry['name']:9s} {label:4s} page {measurement['page_seconds'] or float('nan'):8.3f}s"
+                f" wall {wall:8.2f}s"
                 f" guest user {measurement['guest'].get('user', float('nan')):7.2f}s"
                 f" browser cpu {measurement['browser_cpu_seconds']:7.2f}s"
                 f" rss {peak_rss / (1 << 20):6.0f} MiB status {status}",
@@ -274,6 +414,30 @@ def main():
     parser.add_argument("--site", help="a built site directory to serve")
     parser.add_argument("--url", help="test this address instead of serving a directory")
     parser.add_argument("--engine", help="overlay this engine directory over the site's qemu/")
+    parser.add_argument(
+        "--guest-engine",
+        choices=GUEST_ENGINES,
+        default=DEFAULT_GUEST_ENGINE,
+        help="which of the page's engines runs the guest",
+    )
+    parser.add_argument(
+        "--fetch",
+        choices=FETCH_MODES,
+        default=DEFAULT_FETCH,
+        help="when the closure downloads: all before the shell starts, or as the guest opens it",
+    )
+    parser.add_argument(
+        "--cpus",
+        type=int,
+        default=DEFAULT_GUEST.cpus,
+        help="the unkernel guest's CPUs",
+    )
+    parser.add_argument(
+        "--mem",
+        type=int,
+        default=DEFAULT_GUEST.memory_mib,
+        help="the unkernel guest's memory, MiB",
+    )
     parser.add_argument("--json", help="write the measurements here")
     parser.add_argument("--baseline", help="an earlier --json file to print ratios against")
     parser.add_argument("--only", action="append", help="run only this entry (repeatable)")
@@ -298,6 +462,7 @@ def main():
             site, scratch = emu.overlay_engine(site, args.engine)
         base, shutdown = cpu.serve(site)
 
+    guest = Guest(cpus=args.cpus, memory_mib=args.mem)
     suite = [e for e in SUITE if not args.only or e["name"] in args.only]
     baseline = None
     if args.baseline:
@@ -309,10 +474,19 @@ def main():
     try:
         for entry in suite:
             print(f"== {entry['name']}: {entry['command']}", flush=True)
-            results.append(run_entry(entry, base, args.browser, runs_dir))
+            results.append(run_entry(entry, base, args.browser, runs_dir, args.guest_engine, args.fetch, guest))
             if args.json:
+                record = {
+                    "engine": args.engine or "site",
+                    "guest_engine": args.guest_engine,
+                    "fetch": args.fetch,
+                    "results": results,
+                }
+                # Only the unkernel guest has a size a link chooses.
+                if args.guest_engine == UNKERNEL_ENGINE:
+                    record["guest"] = {"cpus": guest.cpus, "memory_mib": guest.memory_mib}
                 with open(args.json, "w") as f:
-                    json.dump({"engine": args.engine or "site", "results": results}, f, indent=2)
+                    json.dump(record, f, indent=2)
     finally:
         if shutdown:
             shutdown()

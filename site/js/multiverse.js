@@ -33,35 +33,71 @@ export const shardOf = (attr) =>
     .map((c) => (/[a-z0-9]/.test(c) ? c : "_"))
     .join("") || "_";
 
-const shardCache = new Map();
+// The status a file the index does not have answers with, as opposed
+// to one the index failed to serve.
+const HTTP_NOT_FOUND = 404;
 
-function fetchShard(dir, attr) {
-  const key = `${dir}/${shardOf(attr)}`;
-  if (!shardCache.has(key)) {
-    shardCache.set(
-      key,
-      fetch(`${MULTIVERSE_URL}/${key}.json`).then((res) => {
-        // A missing shard means no attribute starts with those
-        // characters, which is the same answer as a shard that loads
-        // and does not hold it.
-        if (!res.ok) {
-          return { attrs: {} };
-        }
-        return res.json();
-      }),
-    );
+// One JSON file from the index, fetched once per `key` and kept in
+// `cache` for the life of the page. A 404 answers `missing` when the
+// caller says what a missing file means; with no `missing`, a 404 fails
+// like any other error. A file that could not be read rejects with an
+// Error naming the file's URL, and is dropped from the cache, so the
+// next lookup fetches the file again. Kept, the failure would fail
+// every later lookup for the life of the page, or answer every one of
+// them wrongly.
+//
+// Shared by the index's readers here and in outputs.js, which reads
+// the same site.
+export function indexFile(cache, key, url, { missing } = {}) {
+  if (cache.has(key)) {
+    return cache.get(key);
   }
-  return shardCache.get(key);
+
+  const file = fetch(url)
+    .then((res) => {
+      if (res.status === HTTP_NOT_FOUND && missing !== undefined) {
+        return missing;
+      }
+      // Any other failure says nothing about what the index holds.
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return res.json();
+    })
+    .catch((err) => {
+      throw new Error(`${url}: ${err.message}`);
+    });
+  cache.set(key, file);
+
+  // Dropped once it fails, unless a newer fetch already took its place.
+  file.catch(() => {
+    if (cache.get(key) === file) {
+      cache.delete(key);
+    }
+  });
+  return file;
 }
 
-let namesPromise;
+const shardCache = new Map();
+
+// A missing shard means no attribute starts with those characters,
+// which is the same answer as a shard that loads and does not hold it.
+function fetchShard(dir, attr) {
+  const key = `${dir}/${shardOf(attr)}`;
+  return indexFile(shardCache, key, `${MULTIVERSE_URL}/${key}.json`, {
+    missing: { attrs: {} },
+  });
+}
 
 // The autocomplete corpus: attribute -> how many versions it ever had.
+// The index always has the file, so a missing one is a failure too.
+const NAMES = "names.json";
+const namesCache = new Map();
+
 export function attrNames() {
-  namesPromise ??= fetch(`${MULTIVERSE_URL}/names.json`)
-    .then((res) => res.json())
-    .then((json) => json.attrs);
-  return namesPromise;
+  return indexFile(namesCache, NAMES, `${MULTIVERSE_URL}/${NAMES}`).then(
+    (json) => json.attrs,
+  );
 }
 
 // Whether trynix can attempt this version at all, which is the one
@@ -161,35 +197,140 @@ export async function versionRowsOf(attr) {
   return mergeVersions(attr, all.attrs?.[attr], meta.attrs?.[attr]);
 }
 
-// Version ordering good enough to sort a picker: numeric runs compare
-// as numbers, everything else lexically, and a release sorts above its
-// own prereleases (1.2 over 1.2-rc1) because the shorter run wins when
-// every shared component is equal.
+// Version ordering for the picker and for a link's newest version, as
+// Nix's compareVersions orders nixpkgs' version strings, with one
+// change: a release sorts above its own prereleases (1.2 over 1.2-rc1,
+// 1.2beta3 and Python's 1.2a1), where Nix puts the prerelease first.
+//
+// Two versions compare part by part, each part by its kind first and
+// its spelling only within a kind (partKey), which keeps the order
+// total. Comparing a prerelease word with a release's letter by
+// spelling put 3.15.0a1 above 3.15.0, 3.15.0 above 3.15.0rc1 and
+// 3.15.0rc1 above 3.15.0a1, so a sort's answer hung on the order it
+// was handed the versions in.
 export function compareVersions(a, b) {
-  const split = (v) => v.split(/[.\-_+]/).filter(Boolean);
-  const pa = split(a);
-  const pb = split(b);
+  const ka = versionKeys(a);
+  const kb = versionKeys(b);
+  for (let i = 0; i < Math.max(ka.length, kb.length); i += 1) {
+    const order = compareKeys(ka[i] ?? MISSING, kb[i] ?? MISSING);
+    if (order !== 0) {
+      return order;
+    }
+  }
+  return 0;
+}
 
-  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
-    const x = pa[i];
-    const y = pb[i];
-    if (x === undefined) {
-      return -1;
-    }
-    if (y === undefined) {
-      return 1;
-    }
-    const nx = Number(x);
-    const ny = Number(y);
-    if (Number.isInteger(nx) && Number.isInteger(ny)) {
-      if (nx !== ny) {
-        return nx - ny;
-      }
-      continue;
-    }
-    if (x !== y) {
-      return x < y ? -1 : 1;
-    }
+// The parts of a version as Nix splits them (libstore/names.cc,
+// nextComponent): runs of digits and runs of anything else, with "."
+// and "-" between parts. "8u265-ga" is 8, u, 265, ga.
+const VERSION_PART = /\d+|[^.\-\d]+/g;
+
+// Python's alpha and beta letters: an "a" or "b" glued between a
+// release and a number, with nothing glued after the number, as in
+// 3.15.0a1 and 6.0.0b3. Every such version in the multiverse whose
+// release also shipped came before that release (57 alphas, 66
+// betas). The same letter ending a version is a release after it
+// (OpenSSL's 1.1.1a), and after a separator it starts a commit hash
+// (0.0.6-a31eadd7), so neither of those matches.
+const ALPHA_BETA = /(?<=\d)[ab](?=\d+(?:[.\-]|$))/g;
+
+// A milestone, as Java and Scala projects write one: an "M" after a
+// separator and before a number, as in 2.1.0-M7 and 9.0.0.M10. Every
+// version of that shape in the multiverse is a milestone, and the five
+// whose release also shipped came before that release.
+const MILESTONE = /(?<=[.\-])[Mm](?=\d+(?:[.\-]|$))/g;
+
+// The single letters that are a prerelease where they stand.
+const PRERELEASE_LETTERS = [ALPHA_BETA, MILESTONE];
+
+// Each part of a version as the key it sorts by. A prerelease letter
+// sorts as its lowercase self among the prerelease words, where "m"
+// comes after "dev" and before "rc".
+function versionKeys(version) {
+  const letters = new Set(
+    PRERELEASE_LETTERS.flatMap((pattern) =>
+      [...version.matchAll(pattern)].map((match) => match.index),
+    ),
+  );
+  return [...version.matchAll(VERSION_PART)].map((match) =>
+    letters.has(match.index)
+      ? { kind: PartKind.PRERELEASE, value: match[0].toLowerCase() }
+      : partKey(match[0]),
+  );
+}
+
+const isNumber = (part) => /^\d+$/.test(part);
+
+// What a version part is, oldest kind first. Two parts of different
+// kinds compare by kind alone. These are Nix's rules (componentsLT):
+// "pre" is older than anything, a missing part is older than a number
+// and than letters, and letters are older than a number, so 2.3a is
+// older than 2.3.1. The one change from Nix is PRERELEASE, below a
+// missing part, so 1.2 is newer than 1.2-rc1 while 1.1.1t stays newer
+// than 1.1.1.
+const PartKind = Object.freeze({
+  PRE: 0,
+  PRERELEASE: 1,
+  MISSING: 2,
+  WORD: 3,
+  NUMBER: 4,
+});
+
+// The key past the end of the shorter of two versions.
+const MISSING = { kind: PartKind.MISSING, value: "" };
+
+// The part Nix counts older than any other.
+const PRE = "pre";
+
+// The words nixpkgs versions use for a build that comes before the
+// release it names: "1.0.0-rc.1", "1.2beta3", "3.0.0-preview.26",
+// "3.5-DEV1903", "1.7.0-prerelease-1". Each one counts as older than
+// the release itself. The list is every word that, in the multiverse's
+// versions, follows a release that also shipped and nearly always
+// shipped before that release. Single letters stay off the list:
+// OpenSSL's 1.1.1t and OpenSSH's 9.6p1 come after 1.1.1 and 9.6, and
+// "a", "b" and "M" are a prerelease only where Python writes an alpha
+// or beta and Java a milestone (PRERELEASE_LETTERS).
+const PRERELEASE_WORDS = new Set([
+  PRE,
+  "rc",
+  "alpha",
+  "beta",
+  "dev",
+  "preview",
+  "prerelease",
+  "nightly",
+]);
+
+// A part as { kind, value }. A number's value is the number. A
+// prerelease word's is the word without case or punctuation, so "DEV"
+// and "_rc" count as "dev" and "rc", and 1.0_rc4 sorts above 1.0beta3.
+// Any other letters keep their spelling.
+function partKey(part) {
+  if (isNumber(part)) {
+    return { kind: PartKind.NUMBER, value: Number(part) };
+  }
+
+  const word = part.toLowerCase().replace(/[^a-z]/g, "");
+  if (word === PRE) {
+    return { kind: PartKind.PRE, value: word };
+  }
+  if (PRERELEASE_WORDS.has(word)) {
+    return { kind: PartKind.PRERELEASE, value: word };
+  }
+  return { kind: PartKind.WORD, value: part };
+}
+
+// Two part keys compared, kind first and then value, as -1, 0 or 1.
+function compareKeys(a, b) {
+  if (a.kind !== b.kind) {
+    return Math.sign(a.kind - b.kind);
+  }
+  if (a.value < b.value) {
+    return -1;
+  }
+  if (a.value > b.value) {
+    return 1;
   }
   return 0;
 }
@@ -222,25 +363,20 @@ export async function searchAttrs(query, limit) {
 // for, since a digest belongs to exactly one of them.
 //
 // A shard is a few tens of KB, so a paste costs one small fetch and
-// nothing at all the second time.
+// nothing at all the second time. A missing shard means no indexed path
+// starts with those characters, so the path has no name. A shard that
+// could not be read rejects, and the next paste in it asks again.
 const identifyCache = new Map();
 
 export function identify(digest) {
   const shard = digest.slice(0, 2);
-  if (!identifyCache.has(shard)) {
-    identifyCache.set(
-      shard,
-      fetch(`${MULTIVERSE_URL}/identify/${shard}.json`)
-        .then((res) => (res.ok ? res.json() : {}))
-        // A path nobody can name is still a path this page can boot,
-        // so a failed lookup answers "unknown" rather than throwing.
-        .catch(() => ({})),
-    );
-  }
-  return identifyCache.get(shard).then((entries) => {
-    const hit = entries[digest];
-    return hit === undefined ? null : { attr: hit[0], version: hit[1] };
-  });
+  const url = `${MULTIVERSE_URL}/identify/${shard}.json`;
+  return indexFile(identifyCache, shard, url, { missing: {} }).then(
+    (entries) => {
+      const hit = entries[digest];
+      return hit === undefined ? null : { attr: hit[0], version: hit[1] };
+    },
+  );
 }
 
 // The page on nixmultiverse.com for an attribute, or for one version of
@@ -250,16 +386,17 @@ export function identify(digest) {
 // route out of the query string, so the link is spelled here rather
 // than looked up.
 //
-// `sys` is left off when trynix's system is the one that site already
+// `sys` is left off when the system is the one that site already
 // shows, which makes every link the canonical URL it would write for
-// itself.
-export function multiverseUrl({ attr, version = null }) {
+// itself. `system` is the guest's (config.js), and a parameter so the
+// tests can name one.
+export function multiverseUrl({ attr, version = null, system = SYSTEM }) {
   const params = new URLSearchParams({ pkg: attr });
   if (version !== null) {
     params.set("ver", version);
   }
-  if (SYSTEM !== MULTIVERSE_SITE_SYSTEM) {
-    params.set("sys", SYSTEM);
+  if (system !== MULTIVERSE_SITE_SYSTEM) {
+    params.set("sys", system);
   }
   return `${MULTIVERSE_URL}/?${params}`;
 }

@@ -59,11 +59,33 @@ jobs:
       - name: Guest image
         run: nix build .#guest -L
 
+      # A shared link on a first visit, served without COOP/COEP headers
+      # as GitHub Pages serves it, so the shim's service worker reloads
+      # the page. Every run below serves the real headers and never sees
+      # that reload; a link that lost its packages to the reload went
+      # unnoticed. The cases put the reload before and after the index's
+      # answer, stop it for good, and fail the index. Firefox too, since
+      # its reload is the one that lands after the page has written the
+      # address. No network: the test holds the index and answers for
+      # the index itself.
+      - name: Keeps a shared link through the first visit
+        run: |
+          site="$(nix build .#site --no-link --print-out-paths)"
+          nix run .#link-test -- --site "$site"
+          nix run .#link-test -- --site "$site" --with firefox
+
       # Cold boots in headless chromium: the resume handshake has raced
       # twice, and a race only shows up over repeated fresh starts. This
       # needs the network, since the closure comes from cache.nixos.org.
       - name: Boots to a shell
         run: nix run .#boot-test -- --site "$(nix build .#site --no-link --print-out-paths)" --runs 5
+
+      # The run above takes the engine the page picks, which is unkernel.
+      # The qemu engine is the one with the resume handshake and the
+      # snapshot, and it still serves x86_64 store paths and browsers
+      # without JSPI, so it gets the same repeated cold starts.
+      - name: Boots to a shell on the qemu engine
+        run: nix run .#boot-test -- --site "$(nix build .#site --no-link --print-out-paths)" --engine qemu --runs 5
 
       # The bzip2 decoder is the one the page does not load: it is
       # imported the first time a boot meets a path the cache still
@@ -72,8 +94,22 @@ jobs:
       # 2.7 is bzip2, three paths and a 201 KB archive, so one run buys
       # the module resolving out of the hashed js directory and its wasm
       # fetching under COOP/COEP, neither of which node can stand in for.
+      # hello 2.7 predates Hydra's aarch64 builds, so only the qemu
+      # engine has a build of it to boot.
       - name: Boots a package the cache still keeps in bzip2
-        run: nix run .#boot-test -- --site "$(nix build .#site --no-link --print-out-paths)" --package 'hello@2.7' --runs 1
+        run: nix run .#boot-test -- --site "$(nix build .#site --no-link --print-out-paths)" --package 'hello@2.7' --engine qemu --runs 1
+
+      # GUI programs cross more of the page than anything boot-test
+      # reaches: the relay the page starts in the guest, wland's
+      # compositor on the page, kwshm for foot's pixels, for es2gears
+      # the site's GL driver, the guest's virtio-gpu device and the
+      # page's GL renderer, for xterm the X server every guest has, and
+      # for extremetuxracer both, through GLX on a glamor Xwayland. A
+      # shell appears with every one of those broken. The runner has no
+      # GPU, so Chromium draws WebGL with SwiftShader (--gpu software).
+      # Needs the network, as above.
+      - name: Shows GUI programs' windows
+        run: nix run .#gui-test -- --site "$(nix build .#site --no-link --print-out-paths)" --gpu software
 
       # Missing names must become visible when a package joins a running VM.
       - name: Adds packages after boot through WebMCP

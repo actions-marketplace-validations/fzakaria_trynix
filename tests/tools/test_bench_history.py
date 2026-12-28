@@ -127,3 +127,114 @@ class MergeRecord(unittest.TestCase):
         tool = load()
         fresh = {"tag": "engine-20260909-1605"}
         self.assertIs(tool.merge_record(None, fresh), fresh)
+
+
+class Chronology(unittest.TestCase):
+    """Tests the order records are kept in once two engines share the
+    history. Tags only sort chronologically within one engine, so the
+    order comes from each record's date; the records here are built by
+    hand with tags that would sort the wrong way."""
+
+    def test_records_sort_by_date_across_engines(self):
+        history = load()
+        qemu = {"tag": "engine-20260913-2056", "date": "2026-09-13T13:56:42-07:00"}
+        first = {"tag": "unkernel-0.10.0", "date": "2026-11-20T18:00:00+00:00", "engine": "unkernel"}
+        second = {"tag": "unkernel-0.9.0", "date": "2026-11-21T02:00:00+09:00", "engine": "unkernel"}
+        merged = history.merge_histories([{"records": [first, qemu, second]}])
+        self.assertEqual(
+            [record["tag"] for record in merged["records"]],
+            ["engine-20260913-2056", "unkernel-0.9.0", "unkernel-0.10.0"],
+        )
+
+    def test_a_record_without_a_date_keeps_its_tag_order(self):
+        history = load()
+        dated = {"tag": "engine-b", "date": "2026-09-13T13:56:42-07:00"}
+        undated = {"tag": "engine-a"}
+        merged = history.merge_histories([{"records": [dated, undated]}])
+        self.assertEqual([record["tag"] for record in merged["records"]], ["engine-a", "engine-b"])
+
+
+class UnkernelRecord(unittest.TestCase):
+    """Tests the record an unkernel measurement becomes: named after the
+    unkernel version the site carries, marked with its engine, and
+    holding the qemu engine's numbers from the same run beside its own,
+    and named after the trynix commit as well when the record is of a
+    change to the page. Built from made-up measurements, with no browser."""
+
+    def test_names_the_version_and_keeps_the_baseline(self):
+        history = load()
+        record = history.unkernel_record(
+            version="0.2.0-261119-040e142",
+            machine={"host": "leviathan"},
+            measured="2026-11-20T20:00:00+00:00",
+            unkernel={"results": [{"name": "hello"}]},
+            baseline_tag="engine-20260913-2056",
+            baseline={"results": [{"name": "hello"}]},
+        )
+        self.assertEqual(record["tag"], "unkernel-0.2.0-261119-040e142")
+        self.assertEqual(record["engine"], "unkernel")
+        self.assertEqual(record["date"], "2026-11-20T20:00:00+00:00")
+        self.assertEqual(record["exec"], {"results": [{"name": "hello"}]})
+        self.assertEqual(record["baseline"]["tag"], "engine-20260913-2056")
+        self.assertEqual(record["baseline"]["exec"], {"results": [{"name": "hello"}]})
+        self.assertNotIn("commit", record)
+
+    def test_a_change_to_the_page_gets_a_record_of_its_own(self):
+        # A record of the same unkernel version measured at a later
+        # trynix commit must not replace the version's first record:
+        # the two are built from the same made-up measurements and
+        # merged, and both have to survive under different tags.
+        history = load()
+        measurements = dict(
+            version="0.2.0-261125-cec0a49",
+            machine={"host": "leviathan"},
+            unkernel={"results": [{"name": "hello"}]},
+            baseline_tag="engine-20260913-2056",
+            baseline={"results": [{"name": "hello"}]},
+        )
+        first = history.unkernel_record(measured="2026-11-25T18:00:00+00:00", **measurements)
+        second = history.unkernel_record(
+            measured="2026-11-26T22:00:00+00:00",
+            page_commit={"commit": "897fb44b230eaa3967a3eeda146ab7c080fdd30a", "subject": "Boot unkernel on several CPUs 0.4 s sooner"},
+            **measurements,
+        )
+        self.assertEqual(second["tag"], "unkernel-0.2.0-261125-cec0a49+897fb44")
+        self.assertEqual(second["unkernel_version"], "0.2.0-261125-cec0a49")
+        self.assertEqual(second["commit"], "897fb44b230eaa3967a3eeda146ab7c080fdd30a")
+        self.assertEqual(second["subject"], "Boot unkernel on several CPUs 0.4 s sooner")
+        merged = history.merge_histories([{"records": [second, first]}])
+        self.assertEqual(
+            [record["tag"] for record in merged["records"]],
+            ["unkernel-0.2.0-261125-cec0a49", "unkernel-0.2.0-261125-cec0a49+897fb44"],
+        )
+
+
+class MemoryPolicy(unittest.TestCase):
+    """Tests reading a run's NUMA memory policy from /proc/self/numa_maps,
+    which a record keeps beside the CPUs it was pinned to. numactl
+    --membind sets a policy, not a cpuset, so Mems_allowed in
+    /proc/self/status does not show it. Fed made-up numa_maps text."""
+
+    LINE = "618c01320000 {} file=/nix/store/abc-coreutils/bin/coreutils mapped=22 N1=20 N5=2 kernelpagesize_kB=4\n"
+
+    def test_bound_to_one_node(self):
+        history = load()
+        self.assertEqual(history.memory_policy(self.LINE.format("bind:5")), "bind:5")
+
+    def test_interleaved(self):
+        history = load()
+        self.assertEqual(history.memory_policy(self.LINE.format("interleave:1,5")), "interleave:1,5")
+
+    def test_default(self):
+        """A run with the kernel's default policy is not bound, and the
+        record says nothing."""
+        history = load()
+        self.assertIsNone(history.memory_policy(self.LINE.format("default")))
+
+    def test_empty(self):
+        history = load()
+        self.assertIsNone(history.memory_policy(""))
+
+
+if __name__ == "__main__":
+    unittest.main()

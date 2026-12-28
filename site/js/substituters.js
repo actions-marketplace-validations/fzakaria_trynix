@@ -13,22 +13,122 @@
 // kept in the browser: a link is the way to share a cachix store path,
 // and the key that vouches for it has to travel with it.
 
-import { CACHE_URL } from "./config.js";
-import { parseNarinfo } from "./closure.js";
+import { CACHE_URL, GL_CACHE, GL_DRIVERS } from "./config.js";
+import { digestOf, parseNarinfo } from "./closure.js";
 import { cachedResponse, storeInCache } from "./cache.js";
+
+const STORE_PREFIX = "/nix/store/";
 
 // How the page words a path that every configured cache answered for and
 // none holds, in the walk's error and on the selection.
 export const NOT_FOUND = "not found in any configured cache";
 
+// What vouches for a substituter's narinfos.
+export const Trust = Object.freeze({
+  // A signature by the substituter's key.
+  KEY: "key",
+  // Being served from the page's own origin. Whoever can change a file
+  // there can change the page's JavaScript, which is what checks
+  // signatures, so a key would vouch for nothing the origin does not
+  // already. The files are committed to the repository like the page's
+  // own source (site/gl/), and each NAR is still checked against its
+  // narinfo's NarHash on arrival (store.js).
+  SITE: "site",
+});
+
+// The site's own binary cache, which serves the GL driver every
+// unkernel guest is linked to (gldriver.js) and nothing cache.nixos.org
+// has.
+// An absolute URL, since it is joined to NAR paths and kept as a key
+// in the Cache API.
+export const SITE_CACHE_URL = globalThis.location
+  ? new URL(GL_CACHE, globalThis.location.href).href
+  : GL_CACHE;
+
+// The digests of the store paths the site's cache serves, as
+// drivers.json lists them (siteManifest). The site is asked for these
+// and for nothing else, and asked first: cache.nixos.org has never held
+// them, and asking it anyway puts a 404 per path in the reader's
+// console.
+const sitePaths = new Set();
+
 // Nix's own key for cache.nixos.org, so the default path verifies
-// without the reader configuring anything.
+// without the reader configuring anything, then the site's cache. A
+// cache with `holds` is asked only for the digests in it, ahead of the
+// rest (lookupOrder), so a path cache.nixos.org holds never costs a
+// request to the site.
 export const DEFAULT_SUBSTITUTERS = [
   {
     url: CACHE_URL,
     key: "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+    trust: Trust.KEY,
   },
+  { url: SITE_CACHE_URL, key: null, trust: Trust.SITE, holds: sitePaths },
 ];
+
+// Name the store paths the site's cache serves (siteManifest, from
+// drivers.json).
+export function setSitePaths(storePaths) {
+  sitePaths.clear();
+  for (const storePath of storePaths) {
+    sitePaths.add(digestOf(storePath.slice(STORE_PREFIX.length)));
+  }
+}
+
+// What a page has from a site that publishes no manifest.
+const NO_MANIFEST = Object.freeze({ paths: [], drivers: [], vulkan: null });
+
+// The site's manifest, site/gl/drivers.json: the GL drivers it publishes
+// (gldriver.js), the store path of its Vulkan driver or null (gui.js,
+// sessionEnv), and every store path its cache serves. The committed file
+// names no Vulkan driver: nix/site.nix builds kwvk, adds it to the cache
+// and names it in the copy the site serves. Read once, by
+// the first narinfo lookup or the first caller to want the drivers,
+// whichever comes first: the paths decide which cache a lookup asks,
+// and a store path the site serves, pasted into a page that has just
+// opened, used to be asked of cache.nixos.org alone and called missing.
+// A site with no manifest, which answers 404, has none for the life of
+// the page. A manifest that could not be fetched, for a server error or
+// no answer at all, is asked for again next time: one 503 would
+// otherwise keep the site's GL driver from the page until a reload.
+let manifest = null;
+
+// The status of a site that publishes no manifest.
+const HTTP_NOT_FOUND = 404;
+
+export function siteManifest() {
+  manifest ??= readManifest().catch(() => {
+    manifest = null;
+    return NO_MANIFEST;
+  });
+  return manifest;
+}
+
+async function readManifest() {
+  const res = await fetch(GL_DRIVERS);
+  if (res.status === HTTP_NOT_FOUND) {
+    return NO_MANIFEST;
+  }
+  if (!res.ok) {
+    throw new Error(`${GL_DRIVERS}: HTTP ${res.status}`);
+  }
+  const read = await res.json();
+  const paths = read.paths ?? [];
+  setSitePaths(paths);
+  return {
+    paths,
+    drivers: read.drivers ?? [],
+    vulkan: read.vulkan?.storePath ?? null,
+  };
+}
+
+// The caches to ask for one digest, in order: those that list what they
+// hold and list this digest, then every cache that does not list.
+function lookupOrder(digest, substituters) {
+  const listing = substituters.filter((s) => s.holds?.has(digest));
+  const unlisted = substituters.filter((s) => s.holds === undefined);
+  return [...listing, ...unlisted];
+}
 
 // The extra caches in effect, as the page last set them.
 let extra = [];
@@ -52,7 +152,7 @@ export function parseSubstituters(text) {
       if (url === undefined || key === undefined) {
         throw new Error(`each line needs a URL and a public key: "${line}"`);
       }
-      return { url: url.replace(/\/$/, ""), key };
+      return { url: url.replace(/\/$/, ""), key, trust: Trust.KEY };
     });
 }
 
@@ -70,6 +170,10 @@ function fingerprint(info) {
 // Safari and Chrome before 137) — a third state, because "unverifiable
 // here" is not the same claim as "forged".
 export async function verify(info, substituters) {
+  const served = substituters.find((s) => s.url === info.substituter);
+  if (served?.trust === Trust.SITE) {
+    return true;
+  }
   if (info.sigs.length === 0) {
     return false;
   }
@@ -79,7 +183,7 @@ export async function verify(info, substituters) {
 
   for (const sig of info.sigs) {
     const [name, signature] = sig.split(":");
-    const match = substituters.find((s) => s.key.startsWith(`${name}:`));
+    const match = substituters.find((s) => s.key?.startsWith(`${name}:`));
     if (match === undefined) {
       continue;
     }
@@ -124,8 +228,9 @@ export async function verify(info, substituters) {
 // hold the path, and the reasons are reported together only if none
 // does.
 export async function fetchNarinfo(digest, substituters) {
+  await siteManifest();
   const failures = [];
-  for (const substituter of substituters) {
+  for (const substituter of lookupOrder(digest, substituters)) {
     const url = `${substituter.url}/${digest}.narinfo`;
     let text;
     try {
@@ -163,9 +268,10 @@ export async function fetchNarinfo(digest, substituters) {
 // that follows a boot finds it already there and the check costs one
 // round trip in total.
 export async function holdsPath(digest, substituters) {
+  await siteManifest();
   let asked = false;
 
-  for (const substituter of substituters) {
+  for (const substituter of lookupOrder(digest, substituters)) {
     let text;
     try {
       text = await fetchNarinfoText(`${substituter.url}/${digest}.narinfo`);

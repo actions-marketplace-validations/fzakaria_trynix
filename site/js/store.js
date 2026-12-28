@@ -4,22 +4,45 @@
 // compressed bytes, the number the narinfo priced) into the xzwasm
 // decompressor, then through the NAR parser into entry lists.
 //
-// The cache compresses NARs per path — bzip2 for what it served in
+// The cache compresses NARs per path (bzip2 for what it served in
 // nixpkgs's first years, xz for most of what came after, zstd for the
-// newest — so three decoders are on hand. xzwasm and fzstd arrive as
-// vendored UMD scripts the page loads, so globals are used for those
-// rather than imports; the bzip2 decoder is wasm and is imported the
+// newest), so three decoders are on hand. xzwasm arrives as a
+// vendored UMD script the page loads, so a global is used for it
+// rather than an import; the bzip2 decoder is wasm and is imported the
 // first time a boot meets a bzip2 path, which for most boots is never.
-/* global xzwasm, fzstd */
+// unzstd.js, which feeds zstd's own decoder compiled to wasm, is a
+// classic script the decode workers share, so it is imported for the
+// global it sets; the wasm itself is imported the first time this
+// thread decodes a zstd path (zstdWasm, below).
+/* global xzwasm, unzstd */
 
-import { CACHE_URL } from "./config.js";
+import { CACHE_URL, NAR_CONCURRENCY } from "./config.js";
+import { workerPool } from "./pool.js";
 import { parseNar } from "./nar.js";
 import { fetchWithProgress } from "./net.js";
 import { evictFromCache } from "./cache.js";
 import { verifyHash } from "./hash.js";
 import { log } from "./log.js";
+import { programDirectory } from "./listing.js";
+import "./unzstd.js";
 
-// Downloads run several at a time, but decompression does not.
+// Decompression happens in workers where the browser has them, several
+// archives at once, and on this thread, one at a time, where it does
+// not.
+//
+// The workers are the difference between a boot that is ready when its
+// downloads are and one that then sits decoding. A closure the browser
+// already holds (the compressed NARs are kept in the Cache API) costs
+// no network at all, and its whole boot used to be this: python3's 23
+// archives took about two seconds of the page's thread, one after the
+// other, and while they did the progress bars froze and the engine,
+// whose start-up also needs this thread, was held up behind them. The
+// work is real for every decoder here, zstd's included: compiled to
+// wasm, it still spends about a second on firefox's 402 MB archive. So
+// it is worth spreading over cores.
+//
+// On this thread, downloads run several at a time but decompression
+// does not.
 //
 // Each xz stream instantiates its own decoder, and a NAR can be
 // enormous — gcc unpacks to 143 MB. Several of those decoding at once
@@ -114,6 +137,9 @@ export async function fetchNar(info, onBytes, onCacheRead) {
   for (let attempt = 1; ; attempt += 1) {
     const compressed = await fetchWithProgress(url, { onBytes, onCacheRead });
 
+    // Taken now: decompressing may hand the bytes to a worker, which
+    // leaves this array empty.
+    const fetched = compressed.byteLength;
     const drift = compressedDrift(info, compressed);
     if (drift !== null) {
       log(`${info.storePath}: ${drift}`);
@@ -148,7 +174,7 @@ export async function fetchNar(info, onBytes, onCacheRead) {
       throw new Error(`${info.storePath}: ${problem}`);
     }
     log(`${info.storePath}: ${problem}; fetching again`);
-    onBytes(-compressed.byteLength);
+    onBytes(-fetched);
   }
 }
 
@@ -171,16 +197,82 @@ const NAR_ATTEMPTS = 2;
 // nothing to evict and nothing a second download would fix.
 class DecoderUnavailable extends Error {}
 
+// The compressions the decode workers handle (decode-worker.js).
+const WORKER_COMPRESSIONS = ["xz", "zstd"];
+
+// The pool of decode workers, made on first use; null where there are
+// no workers to be had (a test under node, or a browser that refused to
+// start one), which sends every decode to this thread.
+let decodePool;
+
+function decodeWorkers() {
+  if (decodePool !== undefined) {
+    return decodePool;
+  }
+  if (typeof Worker !== "function") {
+    decodePool = null;
+    return decodePool;
+  }
+
+  // As many workers as downloads in flight, less where the device has
+  // fewer cores to give: one is left for the page and the engine.
+  const cores = globalThis.navigator?.hardwareConcurrency ?? NAR_CONCURRENCY;
+  decodePool = workerPool({
+    size: Math.max(1, Math.min(NAR_CONCURRENCY, cores - 1)),
+    spawn: () => new Worker(new URL("./decode-worker.js", import.meta.url)),
+  });
+  return decodePool;
+}
+
+// Decompress in a worker. Resolves with the archive, or with null when
+// there is no worker to do it. The compressed bytes are handed over
+// rather than copied, so the caller's array is empty afterwards.
+async function decompressInWorker(info, compressed) {
+  const pool = decodeWorkers();
+  if (pool === null || !WORKER_COMPRESSIONS.includes(info.compression)) {
+    return null;
+  }
+
+  try {
+    const { nar } = await pool.run(
+      {
+        compression: info.compression,
+        bytes: compressed,
+        narSize: info.narSize,
+      },
+      [compressed.buffer],
+    );
+    return nar;
+  } catch (err) {
+    log(
+      `failed to decompress ${info.url} (${info.compression}): ${err.message}`,
+    );
+    // A worker that died says the workers cannot be relied on here, not
+    // that the archive is bad. The bytes went with the worker, so this
+    // attempt is lost, but fetchNar fetches again and that attempt and
+    // every later one decodes on this thread.
+    if (err.crashed) {
+      decodePool = null;
+    }
+    throw new Error(`${info.compression} decode failed: ${err.message}`);
+  }
+}
+
 // The archive's bytes, whatever it was compressed with.
 async function decompress(info, compressed) {
   if (info.compression === "none") {
     return compressed;
   }
 
+  const nar = await decompressInWorker(info, compressed);
+  if (nar !== null) {
+    return nar;
+  }
+
   return serialize(async () => {
     try {
       if (info.compression === "zstd") {
-        return fzstd.decompress(compressed);
+        return await unzstdHere(compressed, info.narSize);
       }
       if (info.compression === "bzip2") {
         return await unbzip2(compressed, info.narSize);
@@ -198,6 +290,30 @@ async function decompress(info, compressed) {
       throw new Error(`${info.compression} decode failed: ${err.message}`);
     }
   });
+}
+
+// The zstd decoder's wasm, as unzstd-wasm.js, a script the build
+// generates that sets the global unzstd.js reads it from. Imported the
+// first time this thread decodes a zstd path, which happens only where
+// there are no decode workers or after one has crashed: each worker
+// loads its own copy (decode-worker.js).
+let zstdWasmPromise;
+
+function zstdWasm() {
+  zstdWasmPromise ??= import("./unzstd-wasm.js");
+  return zstdWasmPromise;
+}
+
+// A zstd archive decoded on this thread, once its decoder has loaded.
+async function unzstdHere(compressed, narSize) {
+  try {
+    await zstdWasm();
+  } catch (err) {
+    throw new DecoderUnavailable(
+      `the zstd decoder could not be loaded: ${err.message}`,
+    );
+  }
+  return unzstd(compressed, narSize);
 }
 
 // The bzip2 decoder — crabz2, a Rust one compiled to wasm — fetched
@@ -375,18 +491,24 @@ export function absoluteTarget(linkPath, target) {
 // The programs a store path offers: the names directly under bin/ that
 // a PATH lookup would run — executables and symlinks, not data files
 // and not nested directories.
-const PROGRAM_PATH = /^bin\/[^/]+$/;
 const BIN_PREFIX = "bin/";
 
 export function programsOf(entries) {
+  const bin = entries.find((entry) => `${entry.path}/` === BIN_PREFIX);
+  const directory = programDirectory(bin);
+  if (directory === null) {
+    return [];
+  }
+  const prefix = `${directory}/`;
   return entries
     .filter(
       (entry) =>
-        PROGRAM_PATH.test(entry.path) &&
+        entry.path.startsWith(prefix) &&
+        !entry.path.slice(prefix.length).includes("/") &&
         (entry.type === "symlink" ||
           (entry.type === "regular" && entry.executable)),
     )
-    .map((entry) => entry.path.slice(BIN_PREFIX.length));
+    .map((entry) => entry.path.slice(prefix.length));
 }
 
 // What a program link does when the farm already has one by that name:
@@ -400,9 +522,11 @@ export const Precedence = Object.freeze({
 // Link a store path's programs into the farm directory the guest keeps
 // on PATH. `storePath` is the guest's view of the package
 // (/nix/store/...), which is what the link has to name: the guest
-// reaches it through its own /nix symlink.
+// reaches it through its own /nix symlink. Returns the names linked,
+// which leaves out the ones KEEP left to another package.
 export function linkPrograms(FS, binDir, storePath, programs, precedence) {
   ensureDir(FS, binDir);
+  const linked = [];
   for (const name of programs) {
     const link = `${binDir}/${name}`;
     if (exists(FS, link)) {
@@ -412,7 +536,9 @@ export function linkPrograms(FS, binDir, storePath, programs, precedence) {
       FS.unlink(link);
     }
     FS.symlink(`${storePath}/${BIN_PREFIX}${name}`, link);
+    linked.push(name);
   }
+  return linked;
 }
 
 // Whether a path exists in the emscripten FS, the link itself rather

@@ -2,9 +2,11 @@
 
 > Boot anything nixpkgs ever shipped, in a browser tab. Pick a package
 > and a version from 13 years of nixpkgs history; its closure is fetched
-> from cache.nixos.org into an x86_64 Linux virtual machine running in
-> the page, and you get a shell with the package on PATH. Nothing runs
-> on a server.
+> from cache.nixos.org into a Linux guest running in the page, and you
+> get a shell with the package on PATH. Nothing runs on a server. The
+> guest is aarch64 by default (the unkernel engine); `engine=qemu` in
+> the link runs an x86_64 guest instead, which is what an x86_64 store
+> path needs.
 
 Two things are worth knowing if you are driving this page rather than
 reading it. The selection is entirely in the URL, so most of what the
@@ -21,9 +23,18 @@ link you can construct or send:
 - `?path=/nix/store/<digest>-name` a store path, verbatim
 - `&cache=https://x.cachix.org x-1:<key>` an extra binary cache and the
   key that vouches for it
+- `&file=https://host/data.csv sha256-<base64>` a file, which the guest
+  sees at the store path `pkgs.fetchurl { url; hash; }` gives it; `nix
+  store prefetch-file <url>` prints the hash and that path. The host has
+  to allow cross-origin reads, as raw.githubusercontent.com does
+- `&fetch=all` download the whole closure before the shell starts. On
+  the aarch64 guest the default is `fetch=lazy`: the shell starts once
+  the selected packages are in, and every other store path downloads
+  the first time a program opens it, so a command's first run can
+  wait on the network
 - `&boot=1` start the boot without a click
 
-Repeat `pkg` and `path` for more than one. A package with no version
+Repeat `pkg`, `path` and `file` for more than one. A package with no version
 takes the newest the index has a build for, which makes such a link
 durable. The page rewrites the address bar as the selection changes, so
 whatever is on screen is always a link.
@@ -55,6 +66,8 @@ over the DevTools protocol:
 - `window.trynix.transcript()` returns everything the guest has said
 - `window.trynix.type(text)` sends raw bytes, for an interrupt or a
   partial line
+- `window.trynix.downloads()` says how much of the closure is in the
+  guest's store and how many bytes have been downloaded
 
 Wait for the boot to finish before typing. The page hides the element
 with id `console-veil` when the guest reaches its prompt, and it sends

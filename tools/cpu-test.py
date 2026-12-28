@@ -23,6 +23,7 @@ network at all.
 """
 
 import argparse
+import enum
 import functools
 import http.server
 import json
@@ -56,6 +57,49 @@ STATUS_PREFIX = "cputest-status="
 # of a 404 inside the page.
 MANIFEST = os.path.join("examples", "cache.json")
 CACHE_PATH = "/examples/cache"
+
+
+
+class Gpu(enum.Enum):
+    """What the browser draws WebGL with. OFF is every test that runs no
+    GL; SOFTWARE is SwiftShader, which gives a headless browser on any
+    host a WebGL2 context, for tests of the guest's GL (gui-test.py);
+    HARDWARE is the host's GPU through its OpenGL driver, for measuring
+    the guest's GL where the host has one."""
+
+    OFF = ("--disable-gpu",)
+    SOFTWARE = ("--use-angle=swiftshader", "--enable-unsafe-swiftshader")
+    HARDWARE = ("--use-angle=gl", "--ignore-gpu-blocklist")
+
+
+class WebGpu(enum.Enum):
+    """Whether the browser has a WebGPU adapter, as its switches and the
+    Chromium features it enables. OFF is Chromium's default on Linux,
+    which has navigator.gpu and no adapter; SOFTWARE is Dawn on
+    SwiftShader's Vulkan, which gives a headless browser on any host an
+    adapter, for tests of the guest's Vulkan (gui-test.py). HARDWARE is
+    Dawn on the host's own Vulkan driver, for measuring the guest's
+    Vulkan where the host has a GPU (vk-bench.py); Chromium gives the
+    adapter only with Gpu.HARDWARE beside it, whose switches lift the
+    blocklist and keep WebGL off SwiftShader. The switches are the ones
+    unkernel's own tests pass (its .agents/vk.md)."""
+
+    OFF = ((), ())
+    SOFTWARE = (
+        (
+            "--enable-unsafe-webgpu",
+            "--use-vulkan=swiftshader",
+            "--use-webgpu-adapter=swiftshader",
+        ),
+        ("Vulkan", "WebGPU"),
+    )
+    HARDWARE = (("--enable-unsafe-webgpu",), ("Vulkan", "WebGPU"))
+
+
+# The Chromium features every browser here runs with, whatever its
+# WebGPU: one --enable-features carries them all.
+FEATURES = ("SharedArrayBuffer",)
+
 
 BOOT_LIMIT_SECONDS = 180
 PROBE_LIMIT_SECONDS = 300
@@ -103,8 +147,9 @@ class Browser:
     guest.
     """
 
-    def __init__(self, binary, profile):
+    def __init__(self, binary, profile, gpu=Gpu.OFF, webgpu=WebGpu.OFF):
         self.profile = profile
+        webgpu_switches, webgpu_features = webgpu.value
         self.port = free_port()
         self.stderr = tempfile.NamedTemporaryFile(prefix="chromium-", suffix=".log")
         self.process = subprocess.Popen(
@@ -117,8 +162,9 @@ class Browser:
                 "--no-first-run",
                 "--no-default-browser-check",
                 f"--user-data-dir={profile}",
-                "--disable-gpu",
-                "--enable-features=SharedArrayBuffer",
+                *gpu.value,
+                *webgpu_switches,
+                "--enable-features=" + ",".join(FEATURES + webgpu_features),
                 "--remote-allow-origins=*",
                 "about:blank",
             ],
@@ -271,8 +317,16 @@ def main():
     # The cache is named by a path relative to whatever origin serves the
     # page, so one link works against a local directory and the deployed
     # site alike.
+    #
+    # The probe is x86_64 machine code checking the qemu engine's CPU,
+    # so the link names that engine.
     query = urllib.parse.urlencode(
-        {"path": probe, "cache": f"{CACHE_PATH} {public_key}", "boot": "1"}
+        {
+            "path": probe,
+            "cache": f"{CACHE_PATH} {public_key}",
+            "engine": "qemu",
+            "boot": "1",
+        }
     )
     url = f"{base}/?{query}"
     print(f"booting {url}", flush=True)

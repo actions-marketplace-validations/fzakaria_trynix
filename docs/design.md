@@ -19,6 +19,13 @@ The pieces already exist in sibling projects; trynix is the glue:
 - [qemu-wasm] runs the result — QEMU compiled with emscripten, executing
   an x86_64 guest in the tab.
 
+The page has two engines, and this document describes the first one
+it had, qemu-wasm. The default is now [unkernel](./unkernel.md), a
+Linux kernel compiled to WebAssembly that runs aarch64 programs; it
+shares the resolve, walk and fetch steps below and the store share,
+and replaces the resume. `engine=qemu` in a link selects the engine
+described here.
+
 ## The pipeline
 
 1. **Resolve.** Attribute (and optionally a version range) to one or
@@ -90,6 +97,16 @@ for what is on screen:
 | `pkg=ripgrep`                      | the newest version the index has          |
 | `path=/nix/store/<digest>-name`    | a store path, verbatim                    |
 | `cache=https://x.cachix.org x-1:…` | an extra binary cache and its public key  |
+| `file=https://host/f.csv sha256-…` | a file, at the store path fetchurl gives  |
+| `engine=qemu`                      | the engine, when not the default          |
+| `mem=2048`                         | the unkernel guest's memory, in MiB       |
+| `cpus=8`                           | the unkernel guest's CPUs, 1 to 16        |
+| `fetch=all`                        | download the closure before the shell     |
+| `net=off`                          | the unkernel guest's network, on or off   |
+| `wisp=wss://relay.example.org/`    | the Wisp relay the network goes through   |
+| `sound=off`                        | the guest's sound switch                  |
+| `vk=1`                             | the unkernel guest's Vulkan, off or on    |
+| `run=sol+%26`                      | type a command at the shell once it is up |
 | `boot=1`                           | start without a click                     |
 
 Each parameter may repeat. `cache` is what makes a store path from
@@ -103,8 +120,74 @@ to allow cross-origin reads for a page to fetch from it at all.
 `boot=1` works in any link. The page never adds it to the address bar
 itself, though: a link copied from there lands on the selection with
 the Boot button ready, rather than starting a download on open. The
-one link the page writes with it is its own "start over in a fresh
-VM" reload, where starting at once is the point.
+page writes it only where starting at once is the point: its own
+"start over in a fresh VM" reload, and after a boot that failed once
+its engine started, the Start over button and the link the boot tool
+answers with ([webmcp.md](webmcp.md)).
+
+`run=` is typed at the guest's shell once the guest is at its prompt,
+followed by Enter, as if the reader had typed it: it is echoed at the
+prompt, goes into the shell's history and stops on Ctrl-C. A newline
+in it (`%0A`) separates commands. The page keeps it in the address
+bar, so a copied link shows the next reader the same command, after
+they press Boot. The Try links on the page all carry `boot=1` and a
+`run=`, so each example starts and shows itself in one click.
+
+## Files a link names
+
+`file=` names a file by its URL and sha256, and the guest finds it at
+the store path `pkgs.fetchurl { url; hash; }` gives it
+([site/js/files.js](../site/js/files.js)): one read-only regular file,
+not executable. `nix store prefetch-file` prints both the hash, in the
+SRI form the link takes, and the path:
+
+```
+$ nix store prefetch-file https://example.org/data.csv
+Downloaded 'https://example.org/data.csv' to '/nix/store/<digest>-data.csv' (hash 'sha256-<base64>=').
+```
+
+The link is then `?pkg=jq&file=https://example.org/data.csv+sha256-<base64>=`,
+and a command names the file by the printed path. The name is the URL's
+last segment, query string included, as fetchurl takes it; a link whose
+URL ends in something nix would not take as a store path's name is
+dropped, as a `cache=` without a key is. Nix's own `sha256:` form of the
+hash works too. A `+` typed into the hash by hand needs no escape: the
+query string reads it as a space, and since a URL holds no space,
+everything after the first space is the hash and its spaces go back to
+`+`. There is no way to give another name.
+
+The page fetches the file with the browser's fetch, so the host has to
+allow cross-origin reads. raw.githubusercontent.com does, and at a
+commit its files never change; archive.org does; GitHub release assets
+and GitLab's raw files do not. Nothing more is trusted than with
+`cache=`: the link already makes the browser fetch from hosts it names,
+and the bytes are checked against the hash before the guest sees any of
+them.
+
+The file joins the guest's store as a path of the closure does
+([site/js/lazy.js](../site/js/lazy.js)): listed in `/nix/store`, as a
+file, from the boot, and fetched the first time the guest touches it,
+or before the shell with `fetch=all`. The x86_64 guest fetches it
+before the shell, as it does everything. It is kept in the Cache API
+like a NAR, so a reload does not fetch it again. Its download counts in
+the progress rows and the strip under the terminal, sized once its
+response says how large it is. A refused fetch, an HTTP error or a hash
+mismatch names the URL on the file's chip and in the status line, and
+the guest gets an I/O error on the path, which the next lookup tries
+again.
+
+A large file costs the tab several times its size while it arrives.
+Measured in headless Chromium on an 800 MiB file served from localhost:
+the fetch took 3.7 s and a read back from the Cache API 1.4 s, and the
+renderer's memory peaked at 2.2 to 3.3 GiB, from the stream's chunks
+waiting for collection, the Cache API's copy of the body on `put` and
+WebCrypto's copy for the hash. The Cache API's quota in that fresh
+profile was 11 GiB; where an entry does not fit, the `put` fails
+silently and the next visit downloads it again
+([site/js/cache.js](../site/js/cache.js)). Once written, unkernel's
+MemoryFs holds its own copy of the file, and a program that maps it
+holds it again in guest memory, so the guest's memory setting has to
+leave room for it.
 
 ## The store share
 
@@ -117,14 +200,33 @@ same path, with `/nix` a symlink into it:
 /share/manifest                   PATH, TERM, LANG, and `resize`
 ```
 
+On the unkernel engine the store can be served before it has arrived
+(the default; [unkernel.md](./unkernel.md#downloads-on-first-use)):
+every path of the closure is listed from its narinfo, its files are
+described from the cache's NAR listing of it, and reading one of them
+waits while the path's NAR downloads. The farm below takes every
+path's programs from the listings, so it is the same as with the
+whole closure downloaded.
+
+The unkernel guest's store also answers for paths outside the
+closure, by name: the X server and the GL driver every guest is linked
+to (`/run/x11-server`, `/run/opengl-driver`; [gui.md](./gui.md)). The
+page knows only their store paths at the boot, so the store does not
+list them and nothing of them is fetched. The first lookup inside one
+starts the walk of its closure, each path joining the store as the
+walk finds it, and is answered once the root has joined; its files
+download as they are opened. Their programs stay out of the farm
+below.
+
 `/share/bin` is a farm of symlinks, one per program in the closure, and
 the one directory the guest keeps on PATH. What the reader selected is
-linked first and wins a name collision; the rest of the closure only
-fills names still free, so a dependency never shadows a selection. The
-symlink farm is what makes adding a package to a running VM silent: the
-page writes the new store paths and links, 9p shows them to the guest
-the moment they exist, and the new selection's links replace old ones
-so the most recent choice runs. Nothing is typed at the guest's shell.
+linked first, in the order selected, and the first to take a name keeps
+it; the rest of the closure only fills names still free, so a
+dependency never shadows a selection. The symlink farm is what makes
+adding a package to a running VM silent: the page writes the new store
+paths and links, 9p shows them to the guest the moment they exist, and
+the new selection's links replace old ones so the most recent choice
+runs. Nothing is typed at the guest's shell.
 (The shell remembers a command it has already run at its old path until
 `hash -r`.)
 

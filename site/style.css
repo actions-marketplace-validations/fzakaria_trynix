@@ -8,6 +8,9 @@
   --line: #e0e0e0;
   --accent: #4f6bed;
   --code-bg: #f4f4f4;
+  --good: #2e7d32;
+  --warn: #9a6700;
+  --bad: #c62828;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -17,6 +20,9 @@
     --line: #33363d;
     --accent: #8fa3ff;
     --code-bg: #22252c;
+    --good: #6fcf7a;
+    --warn: #e3b341;
+    --bad: #f28b82;
   }
 }
 * {
@@ -157,12 +163,48 @@ code {
   word-break: break-all;
 }
 
-/* Example links under the intro. */
+/* Example links under the intro, in a <div> spaced as the paragraphs
+   around it are. */
+.examples {
+  margin: 1em 0;
+}
 .examples a {
   white-space: nowrap;
 }
 
-/* The lane tabs: search, ranges, store path. */
+/* The examples past the first few, in a <details> drawn inline: its
+   summary, "N more", reads as the intro's hint phrases do and is kept
+   on one line as each link is, and its links carry on the line once
+   it opens. The summary goes then, since the whole list is out. The
+   closed content needs display: none of its own, because an inline
+   box ignores the content-visibility the browser hides it with. A
+   browser without ::details-content puts the links on a line of their
+   own, which still works. */
+.examples details,
+.examples summary,
+.examples details[open]::details-content {
+  display: inline;
+}
+.examples details:not([open])::details-content {
+  display: none;
+}
+.examples summary {
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: underline dotted var(--muted);
+  text-underline-offset: 3px;
+}
+.examples summary::-webkit-details-marker {
+  display: none;
+}
+.examples summary:hover {
+  text-decoration-color: currentColor;
+}
+.examples details[open] > summary {
+  display: none;
+}
+
+/* The lane tabs: search, ranges, store path, settings. */
 #lanes {
   margin: 1rem 0 0.8rem;
   border-bottom: 1px solid var(--line);
@@ -238,6 +280,111 @@ code {
 #ranges-complete li:hover,
 #ranges-complete li.selected {
   background: var(--code-bg);
+}
+
+/* The settings lane: the guest choice as a short list of radio rows,
+   each option's explanation on the option's own line, then the guest's
+   memory, its CPUs, the downloads, network and Vulkan choices in boxes
+   of the same kind, then the caches. */
+#guest,
+#memory,
+#cpus,
+#downloads,
+#network,
+#vulkan {
+  margin: 0 0 1.2rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+#guest legend,
+#memory legend,
+#cpus legend,
+#downloads legend,
+#network legend,
+#vulkan legend {
+  padding: 0 0.3rem;
+  font-weight: 600;
+}
+#guest label,
+#downloads label,
+#network > label,
+#vulkan label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  cursor: pointer;
+}
+#guest label .muted,
+#downloads label .muted,
+#network > label .muted,
+#vulkan label .muted {
+  display: block;
+  font-size: 13px;
+}
+#guest-status {
+  margin: 0.4rem 0 0;
+  font-size: 13px;
+}
+/* The memory sizes on one row, wrapping on a narrow screen, with room
+   between one size's label and the next size's radio. */
+#memory-sizes,
+#cpu-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.6rem;
+  padding: 0.25rem 0;
+}
+#memory-sizes label,
+#cpu-counts label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+#memory p,
+#cpus p,
+#downloads p,
+#network p,
+#vulkan p {
+  margin: 0.4rem 0 0;
+  font-size: 13px;
+}
+#memory-status:empty,
+#cpu-status:empty,
+#downloads-status:empty,
+#network-status:empty,
+#vulkan-status:empty {
+  display: none;
+}
+/* The Vulkan status line's note on the adapter, coloured by what the
+   browser has (Tone in vulkan.js): a GPU, a software adapter, or none. */
+#vulkan-status [data-tone="good"] {
+  color: var(--good);
+}
+#vulkan-status [data-tone="warn"] {
+  color: var(--warn);
+}
+#vulkan-status [data-tone="bad"] {
+  color: var(--bad);
+}
+/* The relay's field under the network choice, its label beside it. */
+#network .relay {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0.4rem 0 0;
+  font-size: 14px;
+}
+#network .relay input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+}
+.lane h3 {
+  margin: 0 0 0.4rem;
+  font-size: 1em;
 }
 
 #caches-input {
@@ -406,7 +553,7 @@ code {
 }
 
 /* A selected path no configured cache holds. The boot is still
-   offered, because a cache pasted into the caches lane may hold what
+   offered, because a cache pasted under Settings may hold what
    cache.nixos.org has dropped, so this is a warning rather than a
    removal. It carries the accent's outline instead of its fill. */
 #selection .chip.missing {
@@ -503,6 +650,8 @@ code {
   --console-bg: #16181d;
   --console-bar: #0f1013;
   --console-fg: #9a9a9a;
+  --console-hover: #e6e6e6;
+  --window-edge: #3a3d45;
 }
 #console {
   margin-top: 0.8rem;
@@ -510,10 +659,13 @@ code {
   overflow: hidden;
   background: var(--console-bg);
 }
+/* The bar: the tty on the left, and everything after it on the right,
+   however many there are. A narrow phone wraps them to a second line
+   rather than pushing them off the edge. */
 #console-bar {
   display: flex;
-  justify-content: space-between;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0 1rem;
   padding: 0.35rem 0.75rem;
   background: var(--console-bar);
   color: var(--console-fg);
@@ -521,8 +673,190 @@ code {
     12px/1.5 ui-monospace,
     monospace;
 }
+#console-tty {
+  margin-right: auto;
+}
+/* The bar's buttons read as the rest of the bar does, lit on hover. */
+#console-bar button {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+#console-bar button:hover,
+#console-bar button:focus-visible {
+  color: var(--console-hover);
+}
+/* The sound switch, underlined while it waits for the reader's click. */
+#sound-control[hidden] {
+  display: none;
+}
+#sound-control[data-state="waiting"] {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+#sound-control[data-state="off"] {
+  opacity: 0.6;
+}
 #console-body {
   position: relative;
+}
+/* The desktop GUI programs' windows go in, over the terminal: it
+   covers the console's body, and its size is the output the programs
+   are told about. It takes no pointer, so a press outside every window
+   reaches the terminal; wland's window canvases take their own. Under
+   the veil, which is only up while there is no shell. */
+#desktop {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+#desktop[hidden] {
+  display: none;
+}
+/* A window's edge against the terminal behind it: a hairline and a
+   shadow around the window geometry, which wland gives each window
+   element. A full-screen window has nothing behind it. */
+#desktop .wland-window {
+  box-shadow:
+    0 0 0 1px var(--window-edge),
+    0 8px 24px rgb(0 0 0 / 50%);
+}
+#desktop .wland-window[data-wland-fullscreen] {
+  box-shadow: none;
+}
+/* The activity strip under the terminal (site/js/activity.js): closed
+   until the guest waits on something, then one line that slides open,
+   with a pulsing dot, what is going on, a muted detail, the time on the
+   right, and a hairline along the top that fills for a download and
+   sweeps while a program starts. */
+#console-activity {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  max-height: 0;
+  overflow: hidden;
+  padding: 0 0.75rem;
+  background: var(--console-bar);
+  color: var(--console-fg);
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  white-space: nowrap;
+  transition:
+    max-height 0.2s ease,
+    padding 0.2s ease;
+}
+#console-activity[data-visible="true"] {
+  max-height: 2rem;
+  padding: 0.3rem 0.75rem;
+}
+.activity-track {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  overflow: hidden;
+}
+.activity-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+#console-activity[data-progress="sweep"] .activity-fill {
+  width: 30%;
+  animation: activity-sweep 1.4s ease-in-out infinite;
+}
+@keyframes activity-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+.activity-dot {
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: activity-pulse 1.2s ease-in-out infinite;
+}
+@keyframes activity-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+.activity-primary {
+  flex: none;
+}
+.activity-secondary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.6;
+}
+.activity-elapsed {
+  margin-left: auto;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-dot,
+  #console-activity[data-progress="sweep"] .activity-fill {
+    animation: none;
+  }
+}
+
+/* The resize grip: a strip along the frame's bottom edge, a short line
+   in its middle saying it can be taken hold of (site/js/grip.js). */
+#console-grip {
+  height: 0.6rem;
+  cursor: ns-resize;
+  background: var(--console-bar);
+  touch-action: none;
+}
+#console-grip::after {
+  content: "";
+  display: block;
+  width: 2.5rem;
+  height: 2px;
+  margin: calc(0.3rem - 1px) auto 0;
+  border-radius: 1px;
+  background: var(--console-fg);
+  opacity: 0.35;
+}
+#console-grip:hover::after,
+#console-grip:focus-visible::after {
+  opacity: 0.8;
+}
+#console-grip[hidden],
+#console:fullscreen #console-grip {
+  display: none;
+}
+/* Full screen: the bar on top, the key bar at the bottom, and the
+   terminal and windows filling what is between. */
+#console:fullscreen {
+  display: flex;
+  flex-direction: column;
+  border-radius: 0;
+}
+#console:fullscreen #console-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+#console:fullscreen #terminal {
+  flex: 1;
+  min-height: 0;
 }
 #console-veil {
   position: absolute;
@@ -547,6 +881,85 @@ code {
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
+/* A phrase with a short note under it (site/js/hints.js): the dotted
+   underline the progress rows' setting links have, and the note shown
+   on hover or once the phrase is clicked. The phrase is a span, so it
+   needs none of a button's resets. */
+.hint {
+  position: relative;
+}
+.hint-phrase {
+  cursor: pointer;
+  text-decoration: underline dotted var(--muted);
+  text-underline-offset: 3px;
+}
+.hint-phrase:hover,
+.hint-phrase[aria-expanded="true"] {
+  text-decoration-color: currentColor;
+}
+.hint-note {
+  display: none;
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  left: 0;
+  z-index: 10;
+  width: max-content;
+  max-width: min(26rem, 85vw);
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.45;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 15%);
+}
+.hint:hover .hint-note,
+.hint-phrase[aria-expanded="true"] + .hint-note {
+  display: block;
+}
+
+/* On a phone a note that starts under its phrase can run past the
+   right edge of the screen, so the note hangs from the paragraph
+   instead, under its last line and at its width. */
+@media (max-width: 40rem) {
+  .hints {
+    position: relative;
+  }
+  .hint {
+    position: static;
+  }
+  .hint-note {
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
+}
+
+/* A progress row's label that links to its setting: the row reads as
+   before, with a dotted underline saying there is more behind it. */
+a.label {
+  color: inherit;
+  text-decoration: underline dotted var(--muted);
+  text-underline-offset: 3px;
+}
+a.label:hover {
+  text-decoration-color: currentColor;
+}
+
+/* The setting a progress row's link opened, marked for a moment. */
+.flash {
+  animation: flash 1.6s ease-out;
+}
+@keyframes flash {
+  from {
+    box-shadow: 0 0 0 3px var(--accent);
+  }
+  to {
+    box-shadow: 0 0 0 3px transparent;
+  }
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
